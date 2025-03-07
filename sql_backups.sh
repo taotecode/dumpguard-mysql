@@ -56,11 +56,14 @@ DB_USER="root"
 DB_PASSWORD="your_password"
 DB_HOST="localhost"
 DB_PORT="3306"
-DB_NAME="your_database"
+DB_NAME="all"
 
 # 备份目录配置
 BACKUP_ROOT="/data/mysql_backups"  # 备份根目录
 BACKUP_RETAIN_DAYS=365             # 备份保留天数（一年）
+
+# 排除的系统数据库
+EXCLUDE_DBS="mysql,information_schema,performance_schema,sys"
 
 # 命令路径
 MYSQLDUMP_CMD="mysqldump"
@@ -103,6 +106,7 @@ read_config() {
     local backup_retain_days=$(get_config_value "backup" "BACKUP_RETAIN_DAYS")
     local keep_uncompressed=$(get_config_value "backup" "KEEP_UNCOMPRESSED")
     local verify_backup=$(get_config_value "backup" "VERIFY_BACKUP")
+    local exclude_dbs=$(get_config_value "backup" "EXCLUDE_DBS")
     
     # 读取命令配置
     local mysqldump_cmd=$(get_config_value "commands" "MYSQLDUMP_CMD")
@@ -118,6 +122,7 @@ read_config() {
     [ -n "$backup_retain_days" ] && BACKUP_RETAIN_DAYS="$backup_retain_days"
     [ -n "$mysqldump_cmd" ] && MYSQLDUMP_CMD="$mysqldump_cmd"
     [ -n "$mysql_cmd" ] && MYSQL_CMD="$mysql_cmd"
+    [ -n "$exclude_dbs" ] && EXCLUDE_DBS="$exclude_dbs"
     
     # 布尔值需要特殊处理
     if [ -n "$keep_uncompressed" ]; then
@@ -168,16 +173,26 @@ DB_USER=${DB_USER}
 DB_PASSWORD=${DB_PASSWORD}
 DB_HOST=${DB_HOST}
 DB_PORT=${DB_PORT}
+# 默认备份的数据库，all表示所有数据库
 DB_NAME=${DB_NAME}
 
 [backup]
+# 备份根目录路径
 BACKUP_ROOT=${BACKUP_ROOT}
+# 备份保留天数，超过此天数的备份将被自动清理（0表示不清理）
 BACKUP_RETAIN_DAYS=${BACKUP_RETAIN_DAYS}
+# 是否保留未压缩的SQL文件
 KEEP_UNCOMPRESSED=${KEEP_UNCOMPRESSED}
+# 是否验证备份完整性
 VERIFY_BACKUP=${VERIFY_BACKUP}
+# 排除系统数据库列表，使用逗号分隔，仅在DB_NAME=all时生效
+# 常见系统数据库: mysql,sys,information_schema,performance_schema
+EXCLUDE_DBS=${EXCLUDE_DBS}
 
 [commands]
+# mysqldump命令路径
 MYSQLDUMP_CMD=${MYSQLDUMP_CMD}
+# mysql命令路径
 MYSQL_CMD=${MYSQL_CMD}
 EOF
     
@@ -187,11 +202,60 @@ EOF
     print_message $GREEN "默认配置文件已创建: ${CONFIG_FILE}"
 }
 
+# 获取数据库列表
+get_database_list() {
+    print_verbose "获取数据库列表..."
+    
+    # 创建临时配置文件
+    local mysql_config_file="/tmp/mysql_backup_config_$$.cnf"
+    cat > "${mysql_config_file}" << EOF
+[client]
+user=${DB_USER}
+password=${DB_PASSWORD}
+host=${DB_HOST}
+port=${DB_PORT}
+EOF
+    chmod 600 "${mysql_config_file}"
+    
+    # 获取所有数据库列表
+    local all_dbs=$(${MYSQL_CMD} --defaults-extra-file=${mysql_config_file} -e "SHOW DATABASES;" | grep -v "Database")
+    
+    # 删除临时配置文件
+    rm -f "${mysql_config_file}"
+    
+    # 如果指定了特定数据库，则直接返回
+    if [ "${DB_NAME}" != "all" ] && [ "${DB_NAME}" != "ALL" ]; then
+        echo "${DB_NAME}"
+        return
+    fi
+    
+    # 处理排除的数据库
+    local exclude_list=$(echo "${EXCLUDE_DBS}" | tr ',' ' ')
+    local result=""
+    
+    for db in $all_dbs; do
+        local exclude=false
+        for exclude_db in $exclude_list; do
+            if [ "$db" = "$exclude_db" ]; then
+                exclude=true
+                break
+            fi
+        done
+        
+        if [ "$exclude" = false ]; then
+            result="${result} ${db}"
+        fi
+    done
+    
+    echo "$result"
+}
+
 # 检查并创建目录
 create_backup_dir() {
     local year=$(date +%Y)
     local month=$(date +%m)
-    local backup_dir="${BACKUP_ROOT}/${year}/${month}"
+    local db_name=$1
+    local backup_dir="${BACKUP_ROOT}/${year}/${month}/${db_name}"
     
     print_verbose "创建备份目录: ${backup_dir}"
     if [ ! -d "${backup_dir}" ]; then
@@ -273,7 +337,8 @@ verify_backup() {
 
 # 执行备份
 do_backup() {
-    local backup_dir=$1
+    local db_name=$1
+    local backup_dir=$2
     local date_str=$(date +%d)
     local backup_path="${backup_dir}/${date_str}"
     local backup_sql="${backup_path}.sql"
@@ -294,7 +359,7 @@ do_backup() {
         [ -f "${backup_sql}" ] && rm -f "${backup_sql}"
     fi
     
-    print_message $GREEN "开始备份数据库..."
+    print_message $GREEN "开始备份数据库: ${db_name}..."
     print_message $BLUE "备份目录: ${backup_dir}"
     print_message $BLUE "备份文件: ${final_backup}"
     
@@ -312,28 +377,16 @@ do_backup() {
     print_message $YELLOW "正在执行备份..."
     if [ "$VERBOSE" = true ]; then
         print_message $YELLOW "执行以下命令："
-        if [ "${DB_NAME}" = "all" ]; then
-            print_message $YELLOW "${MYSQLDUMP_CMD} --user=${DB_USER} --password=*** --host=${DB_HOST} --port=${DB_PORT} --all-databases [其他选项] > ${backup_sql}"
-        else
-            print_message $YELLOW "${MYSQLDUMP_CMD} --user=${DB_USER} --password=*** --host=${DB_HOST} --port=${DB_PORT} ${DB_NAME} [其他选项] > ${backup_sql}"
-        fi
+        print_message $YELLOW "${MYSQLDUMP_CMD} --user=${DB_USER} --password=*** --host=${DB_HOST} --port=${DB_PORT} ${db_name} [其他选项] > ${backup_sql}"
     fi
     
     # 备份选项
     local dump_options="--add-drop-table --add-drop-database --create-options --triggers --routines --events --single-transaction"
     
     # 执行备份
-    if [ "${DB_NAME}" = "all" ] || [ "${DB_NAME}" = "ALL" ]; then
-        # 备份所有数据库
-        ${MYSQLDUMP_CMD} --user=${DB_USER} --password=${DB_PASSWORD} \
-            --host=${DB_HOST} --port=${DB_PORT} \
-            --all-databases ${dump_options} > "${backup_sql}" 2> "${backup_log}"
-    else
-        # 备份指定数据库
-        ${MYSQLDUMP_CMD} --user=${DB_USER} --password=${DB_PASSWORD} \
-            --host=${DB_HOST} --port=${DB_PORT} \
-            ${dump_options} "${DB_NAME}" > "${backup_sql}" 2> "${backup_log}"
-    fi
+    ${MYSQLDUMP_CMD} --user=${DB_USER} --password=${DB_PASSWORD} \
+        --host=${DB_HOST} --port=${DB_PORT} \
+        ${dump_options} "${db_name}" > "${backup_sql}" 2> "${backup_log}"
     
     local status=$?
     if [ $status -ne 0 ]; then
@@ -343,7 +396,7 @@ do_backup() {
         exit 1
     fi
     
-    print_message $GREEN "数据库备份成功完成！"
+    print_message $GREEN "数据库 ${db_name} 备份成功完成！"
     
     # 验证备份
     if [ "$VERIFY_BACKUP" = true ]; then
@@ -415,14 +468,14 @@ cleanup_old_backups() {
     # 查找所有的 .tgz 备份文件
     find "${BACKUP_ROOT}" -type f -name "*.tgz" | while read backup_file; do
         # 提取日期部分
-        # 期望格式: /path/to/backup/YYYY/MM/DD.tgz
-        local file_date_parts=$(echo "${backup_file}" | grep -oE '/[0-9]{4}/[0-9]{2}/[0-9]{2}\.tgz$')
+        # 期望格式: /path/to/backup/YYYY/MM/DB_NAME/DD.tgz
+        local file_date_parts=$(echo "${backup_file}" | grep -oE '/[0-9]{4}/[0-9]{2}/[^/]+/[0-9]{2}\.tgz$')
         
         if [ -n "${file_date_parts}" ]; then
             # 提取年、月、日
             local year=$(echo "${file_date_parts}" | cut -d'/' -f2)
             local month=$(echo "${file_date_parts}" | cut -d'/' -f3)
-            local day=$(echo "${file_date_parts}" | cut -d'/' -f4 | cut -d'.' -f1)
+            local day=$(echo "${file_date_parts}" | cut -d'/' -f5 | cut -d'.' -f1)
             
             # 转换成时间戳
             local file_date=$(date -d "${year}-${month}-${day}" +%s 2>/dev/null || date -j -f "%Y-%m-%d" "${year}-${month}-${day}" +%s 2>/dev/null)
@@ -537,11 +590,23 @@ main() {
     # 测试数据库连接
     test_db_connection
     
-    # 创建备份目录
-    backup_dir=$(create_backup_dir)
+    # 获取要备份的数据库列表
+    local db_list=$(get_database_list)
     
-    # 执行备份
-    do_backup "${backup_dir}"
+    if [ -z "$db_list" ]; then
+        error_exit "没有找到要备份的数据库"
+    fi
+    
+    print_message $BLUE "将备份以下数据库: $db_list"
+    
+    # 为每个数据库执行备份
+    for db in $db_list; do
+        # 创建备份目录
+        backup_dir=$(create_backup_dir "$db")
+        
+        # 执行备份
+        do_backup "$db" "$backup_dir"
+    done
     
     # 清理旧备份
     cleanup_old_backups

@@ -44,9 +44,10 @@ show_usage() {
     print_message $YELLOW "  --backup      执行数据库备份"
     print_message $YELLOW "    --db=NAME   指定要备份的数据库名称 (可选)"
     print_message $YELLOW "  --restore     执行数据库恢复"
-    print_message $YELLOW "    --db=NAME   指定要恢复的数据库名称 (可选)"
+    print_message $YELLOW "    --db=NAME   指定要恢复的数据库名称 (必需)"
     print_message $YELLOW "  --binlog      执行 binlog 恢复"
     print_message $YELLOW "  --list        列出所有备份"
+    print_message $YELLOW "    --db=NAME   指定要列出的数据库备份 (可选)"
     print_message $YELLOW "  --config      创建或更新配置文件"
     print_message $YELLOW "  --test        运行测试环境"
     print_message $YELLOW "  --log         查看日志文件"
@@ -150,6 +151,13 @@ do_restore() {
         return 1
     fi
     
+    # 检查是否提供了数据库名称
+    if [ -z "$db_name" ]; then
+        print_message $RED "错误: 必须指定要恢复的数据库名称"
+        print_message $YELLOW "使用 --db=NAME 参数指定数据库名称"
+        return 1
+    fi
+    
     print_message $GREEN "执行 MySQL 恢复..."
     
     # 获取用户输入的日期
@@ -181,14 +189,8 @@ do_restore() {
         fi
     done
     
-    # 执行恢复 - 修复调用方式
-    if [ -n "$db_name" ]; then
-        # 使用--db参数调用sql_restore.sh脚本
-        "${SCRIPT_DIR}/sql_restore.sh" --db="${db_name}" "${year}" "${month}" "${day}"
-    else
-        # 不带数据库参数调用脚本
-        "${SCRIPT_DIR}/sql_restore.sh" "${year}" "${month}" "${day}"
-    fi
+    # 执行恢复 - 使用--db参数调用sql_restore.sh脚本
+    "${SCRIPT_DIR}/sql_restore.sh" --db="${db_name}" "${year}" "${month}" "${day}"
     
     local status=$?
     
@@ -293,13 +295,34 @@ do_binlog_restore() {
 # 列出所有备份
 list_backups() {
     local list_script="${SCRIPT_DIR}/sql_list_backups.sh"
+    local db_name=""
+    
+    # 解析参数
+    while [[ "$#" -gt 0 ]]; do
+        case $1 in
+            --db=*)
+                db_name="${1#*=}"
+                shift
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
     
     if ! check_script_exists "$list_script" "列出备份"; then
         return 1
     fi
     
-    print_message $GREEN "列出所有 MySQL 备份..."
-    "$list_script"
+    print_message $GREEN "列出 MySQL 备份..."
+    
+    # 如果指定了数据库名称，则传递给列表脚本
+    if [ -n "$db_name" ]; then
+        "$list_script" --db "$db_name"
+    else
+        "$list_script"
+    fi
+    
     return $?
 }
 
@@ -397,7 +420,24 @@ main() {
                 exit $?
                 ;;
             --list)
-                list_backups
+                shift
+                # 检查是否指定了数据库
+                while [[ "$#" -gt 0 ]]; do
+                    case $1 in
+                        --db=*)
+                            DB_NAME="${1#*=}"
+                            shift
+                            ;;
+                        *)
+                            break
+                            ;;
+                    esac
+                done
+                if [ -n "$DB_NAME" ]; then
+                    list_backups "--db=$DB_NAME"
+                else
+                    list_backups
+                fi
                 exit $?
                 ;;
             --config)

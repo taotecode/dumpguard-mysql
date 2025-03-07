@@ -17,6 +17,7 @@ SHOW_DETAILS=false      # 显示详细信息
 SHOW_LATEST=0           # 显示最新的N个备份，0表示显示全部
 FILTER_YEAR=""          # 按年份筛选
 FILTER_MONTH=""         # 按月份筛选
+FILTER_DB=""            # 按数据库名筛选
 SORT_BY="date"          # 排序方式：date（日期）或 size（大小）
 SORT_ORDER="desc"       # 排序顺序：desc（降序）或 asc（升序）
 
@@ -147,12 +148,13 @@ show_usage() {
     print_message $YELLOW "  -l, --latest N    只显示最新的N个备份"
     print_message $YELLOW "  -y, --year YYYY   按年份筛选"
     print_message $YELLOW "  -m, --month MM    按月份筛选"
+    print_message $YELLOW "  -b, --db NAME     按数据库名筛选"
     print_message $YELLOW "  -s, --sort TYPE   排序方式: date(默认), size"
     print_message $YELLOW "  -a, --asc         按升序排序(默认为降序)"
     print_message $YELLOW "  -c, --check       检查备份完整性"
     print_message $YELLOW "  -h, --help        显示此帮助信息"
     print_message $YELLOW "示例:"
-    print_message $YELLOW "  $0 --year 2024 --month 03 --details"
+    print_message $YELLOW "  $0 --year 2024 --month 03 --db mydb --details"
     print_message $YELLOW "  $0 --latest 5 --sort size"
     exit 1
 }
@@ -199,6 +201,15 @@ parse_args() {
                     show_usage
                 fi
                 ;;
+            -b|--db)
+                if [ -n "$2" ]; then
+                    FILTER_DB="$2"
+                    shift 2
+                else
+                    print_message $RED "错误: --db 需要一个数据库名称"
+                    show_usage
+                fi
+                ;;
             -s|--sort)
                 if [ "$2" = "date" ] || [ "$2" = "size" ]; then
                     SORT_BY=$2
@@ -241,6 +252,9 @@ show_backups() {
         filter_path="${filter_path}/${FILTER_YEAR}"
         if [ -n "$FILTER_MONTH" ]; then
             filter_path="${filter_path}/${FILTER_MONTH}"
+            if [ -n "$FILTER_DB" ]; then
+                filter_path="${filter_path}/${FILTER_DB}"
+            fi
         fi
     fi
     
@@ -286,6 +300,12 @@ show_backups() {
                 fi
             fi
             
+            # 提取数据库名称 - 从路径中提取
+            local db_name=$(echo "$file" | grep -oE '/[0-9]{4}/[0-9]{2}/[^/]+/' | cut -d'/' -f4)
+            if [ -z "$db_name" ]; then
+                db_name="未知"
+            fi
+            
             local relative_path="${file#$BACKUP_ROOT/}"
             local validity="未检查"
             
@@ -298,7 +318,7 @@ show_backups() {
             fi
             
             # 安全地添加到数组，使用竖线作为分隔符
-            backup_files+=("$file|$size|$date_epoch|$date_str|$relative_path|$validity")
+            backup_files+=("$file|$size|$date_epoch|$date_str|$relative_path|$validity|$db_name")
             total_size=$((total_size + size))
             count=$((count + 1))
         fi
@@ -368,22 +388,22 @@ show_backups() {
     # 显示表头
     echo -e "${BOLD}==================================================================================================${NC}"
     if [ "$SHOW_DETAILS" = true ]; then
-        echo -e "${BOLD}备份日期          | 大小     | 路径                        | 时间     | 状态${NC}"
+        echo -e "${BOLD}备份日期          | 大小     | 数据库名称    | 路径                        | 时间     | 状态${NC}"
     else
-        echo -e "${BOLD}备份日期          | 大小     | 路径${NC}"
+        echo -e "${BOLD}备份日期          | 大小     | 数据库名称    | 路径${NC}"
     fi
     echo -e "${BOLD}==================================================================================================${NC}"
     
     # 显示备份列表
     for item in "${backup_files[@]}"; do
-        IFS='|' read -r file size date_epoch date_str path validity <<< "$item"
+        IFS='|' read -r file size date_epoch date_str path validity db_name <<< "$item"
         local readable_size=$(convert_size "$size")
         local age=$(calculate_age "$date_str")
         
         if [ "$SHOW_DETAILS" = true ]; then
-            printf "%-18s | %-8s | %-28s | %-8s | %s\n" "$date_str" "$readable_size" "$path" "$age" "$validity"
+            printf "%-18s | %-8s | %-12s | %-28s | %-8s | %s\n" "$date_str" "$readable_size" "$db_name" "$path" "$age" "$validity"
         else
-            printf "%-18s | %-8s | %s\n" "$date_str" "$readable_size" "$path"
+            printf "%-18s | %-8s | %-12s | %s\n" "$date_str" "$readable_size" "$db_name" "$path"
         fi
     done
     
@@ -403,8 +423,8 @@ show_backups() {
         
         # 计算备份频率
         if [ "$SORT_BY" = "date" ] && [ $count -gt 1 ]; then
-            IFS='|' read -r _ _ first_epoch _ _ _ <<< "${backup_files[0]}"
-            IFS='|' read -r _ _ last_epoch _ _ _ <<< "${backup_files[-1]}"
+            IFS='|' read -r _ _ first_epoch _ _ _ _ <<< "${backup_files[0]}"
+            IFS='|' read -r _ _ last_epoch _ _ _ _ <<< "${backup_files[-1]}"
             
             # 确保排序顺序一致
             if [ "$SORT_ORDER" = "asc" ]; then
@@ -423,8 +443,8 @@ show_backups() {
         fi
         
         # 显示第一个和最后一个备份的日期
-        IFS='|' read -r _ _ _ first_date _ _ <<< "${backup_files[0]}"
-        IFS='|' read -r _ _ _ last_date _ _ <<< "${backup_files[-1]}"
+        IFS='|' read -r _ _ _ first_date _ _ _ <<< "${backup_files[0]}"
+        IFS='|' read -r _ _ _ last_date _ _ _ <<< "${backup_files[-1]}"
         
         if [ "$SORT_ORDER" = "asc" ]; then
             print_message $GREEN "- 最早备份: $last_date"

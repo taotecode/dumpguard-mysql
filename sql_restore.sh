@@ -271,12 +271,20 @@ find_backup_file() {
     local year=$1
     local month=$2
     local day=$3
+    local db_name=$4
     
     # 格式化月份和日期，确保两位数格式
     month=$(printf "%02d" "$month")
     day=$(printf "%02d" "$day")
     
-    local backup_file="${BACKUP_ROOT}/${year}/${month}/${day}.tgz"
+    # 检查是否提供了数据库名称
+    if [ -z "$db_name" ]; then
+        print_message $RED "错误: 未指定数据库名称，无法查找备份文件"
+        error_exit "必须指定要恢复的数据库名称。使用 --db=NAME 参数。"
+    fi
+    
+    # 新的备份文件路径格式：备份目录/年份/月份/数据库名/日期.tgz
+    local backup_file="${BACKUP_ROOT}/${year}/${month}/${db_name}/${day}.tgz"
     
     print_message $BLUE "查找备份文件: $backup_file"
     
@@ -289,7 +297,11 @@ find_backup_file() {
         print_message $RED "备份目录不存在: $(dirname "$backup_file")"
         # 尝试查找类似的目录
         print_message $YELLOW "尝试查找备份目录..."
-        if [ -d "$BACKUP_ROOT/$year" ]; then
+        if [ -d "$BACKUP_ROOT/$year/$month" ]; then
+            print_message $YELLOW "找到月份目录: $BACKUP_ROOT/$year/$month"
+            print_message $YELLOW "包含以下数据库目录:"
+            ls -la "$BACKUP_ROOT/$year/$month" 2>/dev/null || echo "无法列出目录内容"
+        elif [ -d "$BACKUP_ROOT/$year" ]; then
             print_message $YELLOW "找到年份目录: $BACKUP_ROOT/$year"
             print_message $YELLOW "包含以下月份目录:"
             ls -la "$BACKUP_ROOT/$year" 2>/dev/null || echo "无法列出目录内容"
@@ -310,17 +322,17 @@ find_backup_file() {
         # 检查不带前导零的路径
         local alt_month="${month#0}"
         local alt_day="${day#0}"
-        local alt_file="${BACKUP_ROOT}/${year}/${alt_month}/${alt_day}.tgz"
+        local alt_file="${BACKUP_ROOT}/${year}/${alt_month}/${db_name}/${alt_day}.tgz"
         
         if [ -f "$alt_file" ]; then
             print_message $GREEN "找到替代文件: $alt_file"
             backup_file="$alt_file"
         else
-            # 在当前月份目录下查找所有tgz文件
-            if [ -d "${BACKUP_ROOT}/${year}/${month}" ]; then
-                local found_files=$(find "${BACKUP_ROOT}/${year}/${month}" -name "*.tgz" 2>/dev/null | head -5)
+            # 在当前数据库目录下查找所有tgz文件
+            if [ -d "${BACKUP_ROOT}/${year}/${month}/${db_name}" ]; then
+                local found_files=$(find "${BACKUP_ROOT}/${year}/${month}/${db_name}" -name "*.tgz" 2>/dev/null | head -5)
                 if [ -n "$found_files" ]; then
-                    print_message $YELLOW "当前月份目录下的备份文件:"
+                    print_message $YELLOW "当前数据库目录下的备份文件:"
                     echo "$found_files"
                 fi
             fi
@@ -636,8 +648,8 @@ main() {
     FOUND_BACKUP_FILE=""
     FOUND_SQL_FILE=""
     
-    # 查找备份文件 - 不再使用命名引用
-    find_backup_file "$YEAR" "$MONTH" "$DAY"
+    # 查找备份文件 - 传递数据库名称参数
+    find_backup_file "$YEAR" "$MONTH" "$DAY" "$RESTORE_DB"
     
     # 使用全局变量检查备份文件
     if [ -z "$FOUND_BACKUP_FILE" ] || [ ! -f "$FOUND_BACKUP_FILE" ]; then

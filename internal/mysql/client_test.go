@@ -117,8 +117,38 @@ func TestReplicationMetadataArgSelectsFlagByToolVersion(t *testing.T) {
 			want:    "--source-data=2",
 		},
 		{
+			name:    "official mysql 8.4 output without distribution",
+			version: "mysqldump  Ver 8.4.2 for Linux on x86_64",
+			want:    "--source-data=2",
+		},
+		{
+			name:    "official mysql 8.0 output without distribution",
+			version: "mysqldump  Ver 8.0.42 for Linux on x86_64",
+			want:    "--source-data=2",
+		},
+		{
+			name:    "official output is anchored after trimming",
+			version: " \tmysqldump Ver 8.4.2 for Linux on x86_64\r\n",
+			want:    "--source-data=2",
+		},
+		{
+			name:    "official output embedded in noise",
+			version: "wrapper: mysqldump Ver 8.4.2 for Linux on x86_64",
+			want:    "--master-data=2",
+		},
+		{
 			name:    "unknown distribution does not reuse client version",
 			version: "mysqldump  Ver 10.13 Distrib unknown",
+			want:    "--master-data=2",
+		},
+		{
+			name:    "numeric MariaDB distribution",
+			version: "mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for debian-linux-gnu (x86_64)",
+			want:    "--master-data=2",
+		},
+		{
+			name:    "MariaDB marker blocks official-format fallback",
+			version: "mysqldump Ver 11.4.2 for Linux on x86_64 (MariaDB)",
 			want:    "--master-data=2",
 		},
 		{name: "version embedded in noise", version: "prefix 8.0.42 suffix", want: "--master-data=2"},

@@ -26,6 +26,8 @@ const (
 
 var (
 	distributionVersionPattern = regexp.MustCompile(`(?i)\bDistrib[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)\b`)
+	distributionMarkerPattern  = regexp.MustCompile(`(?i)\bDistrib\b`)
+	officialDumpVersionPattern = regexp.MustCompile(`(?i)^mysqldump[ \t]+Ver[ \t]+([0-9]+)\.([0-9]+)\.([0-9]+)[ \t]+for\b`)
 	semverVersionPattern       = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 )
 
@@ -317,9 +319,19 @@ func (client *Client) commandName(configured, fallback string) string {
 }
 
 func parseToolVersion(version string) (major, minor, patch int, ok bool) {
-	match := distributionVersionPattern.FindStringSubmatch(version)
-	if match == nil {
-		match = semverVersionPattern.FindStringSubmatch(strings.TrimSpace(version))
+	trimmed := strings.TrimSpace(version)
+	if strings.Contains(strings.ToLower(trimmed), "mariadb") {
+		return 0, 0, 0, false
+	}
+
+	var match []string
+	if distributionMarkerPattern.MatchString(trimmed) {
+		match = distributionVersionPattern.FindStringSubmatch(trimmed)
+	} else {
+		match = officialDumpVersionPattern.FindStringSubmatch(trimmed)
+		if match == nil {
+			match = semverVersionPattern.FindStringSubmatch(trimmed)
+		}
 	}
 	if match == nil {
 		return 0, 0, 0, false

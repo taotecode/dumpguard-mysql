@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	versioninfo "github.com/taotecode/dumpguard-mysql/internal/version"
@@ -14,15 +15,21 @@ var (
 )
 
 func main() {
-	info := versioninfo.Info(buildVersion, buildCommit, buildDate)
+	os.Exit(execute(os.Stdout, os.Stderr, buildVersion, buildCommit, buildDate))
+}
+
+func execute(stdout, stderr io.Writer, version, commit, date string) int {
+	info := versioninfo.Info(version, commit, date)
 	if _, err := fmt.Fprintf(
-		os.Stdout,
+		stdout,
 		"dumpguard %s (commit %s, built %s)\n",
 		info.Version,
 		info.Commit,
 		info.BuildDate,
 	); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "dumpguard: %v\n", err)
-		os.Exit(1)
+		_, _ = fmt.Fprintf(stderr, "dumpguard: %v\n", err)
+		return 1
 	}
+
+	return 0
 }

@@ -161,7 +161,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 		return result, errors.New("restore archive service is nil")
 	}
 
-	verified, err := service.Archives.Verify(request.Archive)
+	verified, err := service.Archives.VerifyContext(ctx, request.Archive)
 	if err != nil {
 		return result, service.failure("verify archive", "", err)
 	}
@@ -221,7 +221,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 	if archiveIdentity.Mode()&os.ModeSymlink != 0 || !archiveIdentity.Mode().IsRegular() {
 		return result, service.failure("reverify archive", "", fmt.Errorf("verified archive is not a regular file: %q", archivePath))
 	}
-	reverified, err := service.Archives.Verify(archivePath)
+	reverified, err := service.Archives.VerifyContext(ctx, archivePath)
 	if err != nil {
 		return result, service.failure("reverify archive", "", err)
 	}
@@ -316,7 +316,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 		}
 	}
 
-	privateItem, err := service.Archives.Verify(privateResult.Archive)
+	privateItem, err := service.Archives.VerifyContext(ctx, privateResult.Archive)
 	if err != nil {
 		return result, service.failure(
 			"verify private archive snapshot",
@@ -370,7 +370,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 		closeErr := sqlFile.Close()
 		return result, service.failure("extract archive", sqlPath, errors.Join(err, syncErr, closeErr))
 	}
-	if err := extractArchive(privateSource, sqlFile); err != nil {
+	if err := extractArchive(ctx, privateSource, sqlFile); err != nil {
 		return result, service.failure("extract archive", sqlPath, err)
 	}
 
@@ -514,11 +514,11 @@ func resolveRestorePaths(request Request, root string, ops fileOps) (string, err
 	return canonical, nil
 }
 
-func extractArchive(source io.ReadCloser, sqlFile syncedFile) error {
-	zipReader, gzipOpenErr := gzip.NewReader(source)
+func extractArchive(ctx context.Context, source io.ReadCloser, sqlFile syncedFile) error {
+	zipReader, gzipOpenErr := gzip.NewReader(&contextReader{ctx: ctx, reader: source})
 	var copyErr, gzipCloseErr error
 	if gzipOpenErr == nil {
-		_, copyErr = io.Copy(sqlFile, zipReader)
+		_, copyErr = io.Copy(sqlFile, &contextReader{ctx: ctx, reader: zipReader})
 		gzipCloseErr = zipReader.Close()
 	}
 	sourceCloseErr := source.Close()

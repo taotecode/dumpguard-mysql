@@ -4,6 +4,7 @@ package archive
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -310,8 +311,19 @@ func (s *Service) FinalizeWithManifest(root, database string, dump io.Reader, pr
 
 // Verify validates the committed triplet, checksum, gzip stream, and manifest.
 func (s *Service) Verify(archivePath string) (Item, error) {
+	return s.VerifyContext(context.Background(), archivePath)
+}
+
+// VerifyContext validates one archive and stops long reads when ctx is canceled.
+func (s *Service) VerifyContext(ctx context.Context, archivePath string) (Item, error) {
 	result := resultFromArchive(archivePath)
 	item := Item{Result: result}
+	if ctx == nil {
+		return item, errors.New("archive verification context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return item, err
+	}
 	if !strings.HasSuffix(archivePath, archiveSuffix) {
 		return item, fmt.Errorf("%w: invalid archive filename", ErrIncomplete)
 	}
@@ -323,27 +335,27 @@ func (s *Service) Verify(archivePath string) (Item, error) {
 		return item, ErrIncomplete
 	}
 
-	metadata, err := readAndValidateManifest(result)
+	metadata, err := readAndValidateManifestContext(ctx, result)
 	item.Metadata = metadata
 	if err != nil {
 		return item, err
 	}
 
-	wantDigest, checksumFilename, err := readChecksum(result.Checksum)
+	wantDigest, checksumFilename, err := readChecksumContext(ctx, result.Checksum)
 	if err != nil {
 		return item, fmt.Errorf("%w: %v", ErrChecksumMismatch, err)
 	}
 	if checksumFilename != filepath.Base(result.Archive) {
 		return item, fmt.Errorf("%w: checksum names %q, want %q", ErrChecksumMismatch, checksumFilename, filepath.Base(result.Archive))
 	}
-	gotDigest, err := digestFile(result.Archive)
+	gotDigest, err := digestFileContext(ctx, result.Archive, s.effectiveOps().openRead)
 	if err != nil {
 		return item, fmt.Errorf("hash archive: %w", err)
 	}
 	if gotDigest != wantDigest {
 		return item, ErrChecksumMismatch
 	}
-	if err := s.validateGzip(result.Archive); err != nil {
+	if err := s.validateGzipContext(ctx, result.Archive); err != nil {
 		return item, fmt.Errorf("validate gzip stream: %w", err)
 	}
 
@@ -510,6 +522,11 @@ func FinalizeWithManifest(root, database string, dump io.Reader, provider Manife
 // Verify validates one archive using a stateless service.
 func Verify(archivePath string) (Item, error) {
 	return New().Verify(archivePath)
+}
+
+// VerifyContext validates one archive using a stateless service and ctx.
+func VerifyContext(ctx context.Context, archivePath string) (Item, error) {
+	return New().VerifyContext(ctx, archivePath)
 }
 
 // List lists one database's archives using a stateless service.
@@ -818,13 +835,23 @@ func syncDirectory(path string) error {
 }
 
 func digestFile(path string) ([sha256.Size]byte, error) {
+	return digestFileContext(context.Background(), path, func(path string) (io.ReadCloser, error) {
+		return os.Open(path)
+	})
+}
+
+func digestFileContext(
+	ctx context.Context,
+	path string,
+	openRead func(string) (io.ReadCloser, error),
+) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	file, err := os.Open(path)
+	file, err := openRead(path)
 	if err != nil {
 		return digest, err
 	}
 	hash := sha256.New()
-	_, copyErr := io.Copy(hash, file)
+	_, copyErr := io.Copy(hash, &contextReader{ctx: ctx, reader: file})
 	closeErr := file.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		return digest, err
@@ -867,8 +894,12 @@ func artifactByPath(artifacts []ownedFile, path string) ownedFile {
 }
 
 func readChecksum(path string) ([sha256.Size]byte, string, error) {
+	return readChecksumContext(context.Background(), path)
+}
+
+func readChecksumContext(ctx context.Context, path string) ([sha256.Size]byte, string, error) {
 	var digest [sha256.Size]byte
-	contents, err := readLimitedFile(path, MaxChecksumBytes, "checksum")
+	contents, err := readLimitedFileContext(ctx, path, MaxChecksumBytes, "checksum")
 	if err != nil {
 		return digest, "", err
 	}
@@ -889,22 +920,30 @@ func readChecksum(path string) ([sha256.Size]byte, string, error) {
 }
 
 func (s *Service) validateGzip(path string) error {
+	return s.validateGzipContext(context.Background(), path)
+}
+
+func (s *Service) validateGzipContext(ctx context.Context, path string) error {
 	file, err := s.effectiveOps().openRead(path)
 	if err != nil {
 		return err
 	}
-	reader, err := gzip.NewReader(file)
+	reader, err := gzip.NewReader(&contextReader{ctx: ctx, reader: file})
 	if err != nil {
 		return errors.Join(err, file.Close())
 	}
-	_, readErr := io.Copy(io.Discard, reader)
+	_, readErr := io.Copy(io.Discard, &contextReader{ctx: ctx, reader: reader})
 	readerCloseErr := reader.Close()
 	fileCloseErr := file.Close()
 	return errors.Join(readErr, readerCloseErr, fileCloseErr)
 }
 
 func readAndValidateManifest(result Result) (Manifest, error) {
-	manifest, err := readManifest(result.Manifest)
+	return readAndValidateManifestContext(context.Background(), result)
+}
+
+func readAndValidateManifestContext(ctx context.Context, result Result) (Manifest, error) {
+	manifest, err := readManifestContext(ctx, result.Manifest)
 	if err != nil {
 		return manifest, fmt.Errorf("read manifest: %w", err)
 	}
@@ -925,8 +964,12 @@ func readAndValidateManifest(result Result) (Manifest, error) {
 }
 
 func readManifest(path string) (Manifest, error) {
+	return readManifestContext(context.Background(), path)
+}
+
+func readManifestContext(ctx context.Context, path string) (Manifest, error) {
 	var manifest Manifest
-	contents, err := readLimitedFile(path, MaxManifestBytes, "manifest")
+	contents, err := readLimitedFileContext(ctx, path, MaxManifestBytes, "manifest")
 	if err != nil {
 		return manifest, err
 	}
@@ -947,11 +990,15 @@ func readManifest(path string) (Manifest, error) {
 }
 
 func readLimitedFile(path string, maximum int, label string) ([]byte, error) {
+	return readLimitedFileContext(context.Background(), path, maximum, label)
+}
+
+func readLimitedFileContext(ctx context.Context, path string, maximum int, label string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	contents, readErr := io.ReadAll(io.LimitReader(file, int64(maximum)+1))
+	contents, readErr := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, int64(maximum)+1))
 	closeErr := file.Close()
 	if err := errors.Join(readErr, closeErr); err != nil {
 		return nil, err
@@ -960,6 +1007,18 @@ func readLimitedFile(path string, maximum int, label string) ([]byte, error) {
 		return nil, fmt.Errorf("%s exceeds %d bytes", label, maximum)
 	}
 	return contents, nil
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (reader *contextReader) Read(buffer []byte) (int, error) {
+	if err := reader.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return reader.reader.Read(buffer)
 }
 
 func archiveIdentity(archivePath string) (time.Time, string, error) {

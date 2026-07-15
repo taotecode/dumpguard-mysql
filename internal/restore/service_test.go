@@ -964,11 +964,11 @@ func TestRestoreRejectsUnsafeRequestsBeforeSideEffects(t *testing.T) {
 	}
 }
 
-func TestRestoreChecksArchiveBeforeCanceledContextAndPreservesCancellation(t *testing.T) {
+func TestRestoreCancellationStopsInitialArchiveVerificationBeforeMySQL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	t.Run("tampered archive wins because verification is first", func(t *testing.T) {
+	t.Run("tampered archive is not read after cancellation", func(t *testing.T) {
 		archives, archived := seedRestoreArchive(t, restoreTestSQL)
 		file, err := os.OpenFile(archived.Archive, os.O_APPEND|os.O_WRONLY, 0)
 		if err != nil {
@@ -984,8 +984,12 @@ func TestRestoreChecksArchiveBeforeCanceledContextAndPreservesCancellation(t *te
 		service := NewService(fakeRunner, archives)
 
 		_, err = service.Restore(ctx, Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt})
-		if !errors.Is(err, archive.ErrChecksumMismatch) || errors.Is(err, context.Canceled) {
-			t.Fatalf("Restore() error = %v, want checksum mismatch before context cancellation", err)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, archive.ErrChecksumMismatch) {
+			t.Fatalf("Restore() error = %v, want context cancellation before checksum work", err)
+		}
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Stage != "verify archive" {
+			t.Fatalf("Restore() failure = %#v, want initial archive verification stage", failure)
 		}
 		if len(fakeRunner.Calls) != 0 {
 			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
@@ -1001,10 +1005,53 @@ func TestRestoreChecksArchiveBeforeCanceledContextAndPreservesCancellation(t *te
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Restore() error = %v, want context.Canceled", err)
 		}
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Stage != "verify archive" {
+			t.Fatalf("Restore() failure = %#v, want initial archive verification stage", failure)
+		}
 		if len(fakeRunner.Calls) != 0 {
 			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
 		}
 	})
+}
+
+func TestRestoreCancellationStopsExtractionAfterFirstChunkBeforeMySQL(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, strings.Repeat(restoreTestSQL, 256))
+	fakeRunner, _ := successfulRestoreRunner(t, strings.Repeat(restoreTestSQL, 256), 1)
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	var source *cancelAfterFirstRestoreReadCloser
+	service.ops.openPrivate = func(path string) (io.ReadCloser, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		source = &cancelAfterFirstRestoreReadCloser{source: file, cancel: cancel, maximum: 16}
+		return source, nil
+	}
+
+	_, err := service.Restore(ctx, Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore() error = %v, want context.Canceled", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "extract archive" {
+		t.Fatalf("Restore() failure = %#v, want extract stage", failure)
+	}
+	if source == nil || source.readCalls != 1 || source.bytesRead == 0 || source.bytesRead > source.maximum {
+		t.Fatalf("Restore() extraction source = %#v, want exactly one bounded read", source)
+	}
+	if source.eof || !source.closed {
+		t.Fatalf("Restore() extraction source eof/closed = %t/%t, want false/true", source.eof, source.closed)
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want no create/import/verify MySQL calls", fakeRunner.Calls)
+	}
 }
 
 func TestCopyPrivateArtifactRejectsGrowthAtPinnedSizeWithoutExhaustingSource(t *testing.T) {
@@ -1187,6 +1234,37 @@ func (reader *observedStatReadCloser) Stat() (os.FileInfo, error) {
 
 func (reader *observedStatReadCloser) Close() error {
 	return reader.file.Close()
+}
+
+type cancelAfterFirstRestoreReadCloser struct {
+	source    io.ReadCloser
+	cancel    context.CancelFunc
+	maximum   int
+	readCalls int
+	bytesRead int
+	eof       bool
+	closed    bool
+}
+
+func (reader *cancelAfterFirstRestoreReadCloser) Read(buffer []byte) (int, error) {
+	reader.readCalls++
+	if len(buffer) > reader.maximum {
+		buffer = buffer[:reader.maximum]
+	}
+	read, err := reader.source.Read(buffer)
+	reader.bytesRead += read
+	if errors.Is(err, io.EOF) {
+		reader.eof = true
+	}
+	if reader.readCalls == 1 {
+		reader.cancel()
+	}
+	return read, err
+}
+
+func (reader *cancelAfterFirstRestoreReadCloser) Close() error {
+	reader.closed = true
+	return reader.source.Close()
 }
 
 func seedRestoreArchive(t *testing.T, sql string) (*archive.Service, archive.Result) {

@@ -3,6 +3,7 @@ package archive
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -722,6 +723,78 @@ func TestVerifyReturnsMetadataForValidArchive(t *testing.T) {
 	}
 }
 
+func TestVerifyContextCancelsArchiveHashAfterFirstChunk(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, strings.Repeat("INSERT INTO t VALUES (1);\n", 256))
+	ctx, cancel := context.WithCancel(context.Background())
+	service := New()
+	openCalls := 0
+	var source *cancelAfterFirstReadCloser
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		openCalls++
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		if openCalls == 1 {
+			source = &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}
+			return source, nil
+		}
+		return file, nil
+	}
+
+	_, err := service.VerifyContext(ctx, result.Archive)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "hash archive") {
+		t.Fatalf("VerifyContext() error = %v, want hash-stage context cancellation", err)
+	}
+	if openCalls != 1 {
+		t.Fatalf("VerifyContext() archive open calls = %d, want 1", openCalls)
+	}
+	if source == nil || source.readCalls != 1 || source.bytesRead == 0 || source.bytesRead > source.maximum {
+		t.Fatalf("VerifyContext() source = %#v, want exactly one bounded read", source)
+	}
+	if source.eof || !source.closed {
+		t.Fatalf("VerifyContext() source eof/closed = %t/%t, want false/true", source.eof, source.closed)
+	}
+}
+
+func TestVerifyContextCancelsGzipValidationAfterFirstChunk(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, strings.Repeat("INSERT INTO t VALUES (1);\n", 256))
+	ctx, cancel := context.WithCancel(context.Background())
+	service := New()
+	openCalls := 0
+	var source *cancelAfterFirstReadCloser
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		openCalls++
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		if openCalls == 2 {
+			source = &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}
+			return source, nil
+		}
+		return file, nil
+	}
+
+	_, err := service.VerifyContext(ctx, result.Archive)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "validate gzip stream") {
+		t.Fatalf("VerifyContext() error = %v, want gzip-stage context cancellation", err)
+	}
+	if openCalls != 2 {
+		t.Fatalf("VerifyContext() archive open calls = %d, want 2", openCalls)
+	}
+	if source == nil || source.readCalls != 1 || source.bytesRead == 0 || source.bytesRead > source.maximum {
+		t.Fatalf("VerifyContext() gzip source = %#v, want exactly one bounded read", source)
+	}
+	if source.eof || !source.closed {
+		t.Fatalf("VerifyContext() gzip source eof/closed = %t/%t, want false/true", source.eof, source.closed)
+	}
+}
+
 func TestFinalizeAndVerifySupportsDatabaseNameWithInternalDoubleSpaces(t *testing.T) {
 	root := t.TempDir()
 	database := "sales  data"
@@ -899,7 +972,10 @@ func TestVerifyJoinsFileCloseErrorWhenGzipReaderCreationFails(t *testing.T) {
 			return nil, err
 		}
 		openCalls++
-		return &failingCloseReadCloser{ReadCloser: file, closeErr: closeFailure}, nil
+		if openCalls == 2 {
+			return &failingCloseReadCloser{ReadCloser: file, closeErr: closeFailure}, nil
+		}
+		return file, nil
 	}
 
 	_, err := service.Verify(result.Archive)
@@ -909,8 +985,8 @@ func TestVerifyJoinsFileCloseErrorWhenGzipReaderCreationFails(t *testing.T) {
 	if !errors.Is(err, closeFailure) {
 		t.Fatalf("Verify() error = %v, want joined close failure", err)
 	}
-	if openCalls != 1 {
-		t.Fatalf("gzip validation open calls = %d, want 1", openCalls)
+	if openCalls != 2 {
+		t.Fatalf("hash and gzip validation open calls = %d, want 2", openCalls)
 	}
 }
 
@@ -1276,6 +1352,37 @@ type failingWriteArchiveFile struct {
 type failingCloseReadCloser struct {
 	io.ReadCloser
 	closeErr error
+}
+
+type cancelAfterFirstReadCloser struct {
+	source    io.ReadCloser
+	cancel    context.CancelFunc
+	maximum   int
+	readCalls int
+	bytesRead int
+	eof       bool
+	closed    bool
+}
+
+func (reader *cancelAfterFirstReadCloser) Read(buffer []byte) (int, error) {
+	reader.readCalls++
+	if len(buffer) > reader.maximum {
+		buffer = buffer[:reader.maximum]
+	}
+	read, err := reader.source.Read(buffer)
+	reader.bytesRead += read
+	if errors.Is(err, io.EOF) {
+		reader.eof = true
+	}
+	if reader.readCalls == 1 {
+		reader.cancel()
+	}
+	return read, err
+}
+
+func (reader *cancelAfterFirstReadCloser) Close() error {
+	reader.closed = true
+	return reader.source.Close()
 }
 
 func (file *failingCloseReadCloser) Close() error {

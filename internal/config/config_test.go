@@ -168,6 +168,75 @@ func TestLoadBytesRejectsUnknownFieldsWithoutLeakingValues(t *testing.T) {
 	}
 }
 
+func TestLoadBytesRejectsSecondDocumentWithoutLeakingValues(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+database:
+  host: first.example
+---
+database:
+  host: should-not-leak
+`))
+	if err == nil {
+		t.Fatal("LoadBytes() error = nil, want multiple-document error")
+	}
+	if !strings.Contains(err.Error(), "multiple documents") {
+		t.Fatalf("LoadBytes() error = %q, want multiple-document diagnostic", err)
+	}
+	if strings.Contains(err.Error(), "should-not-leak") {
+		t.Fatalf("LoadBytes() error leaked a value: %v", err)
+	}
+}
+
+func TestLoadBytesRejectsExplicitEmptySecondDocument(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+database:
+  host: first.example
+---
+`))
+	if err == nil {
+		t.Fatal("LoadBytes() error = nil, want empty second-document error")
+	}
+	if !strings.Contains(err.Error(), "multiple documents") {
+		t.Fatalf("LoadBytes() error = %q, want multiple-document diagnostic", err)
+	}
+}
+
+func TestLoadBytesRejectsSyntaxErrorInSecondDocumentWithoutLeakingValues(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+database:
+  host: first.example
+---
+database:
+  host: should-not-leak
+  broken: [
+`))
+	if err == nil {
+		t.Fatal("LoadBytes() error = nil, want second-document syntax error")
+	}
+	if !strings.Contains(err.Error(), "decode YAML") {
+		t.Fatalf("LoadBytes() error = %q, want YAML decode diagnostic", err)
+	}
+	if strings.Contains(err.Error(), "should-not-leak") {
+		t.Fatalf("LoadBytes() error leaked a value: %v", err)
+	}
+}
+
+func TestLoadBytesAcceptsTrailingWhitespaceAndComments(t *testing.T) {
+	got, err := LoadBytes([]byte(`
+database:
+  host: first.example
+
+# trailing comment only
+
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes() error = %v, want nil", err)
+	}
+	if got.Database.Host != "first.example" {
+		t.Fatalf("database.host = %q, want %q", got.Database.Host, "first.example")
+	}
+}
+
 func TestValidateAcceptsValidConfig(t *testing.T) {
 	cfg := validConfig()
 	modeLookupCalled := false
@@ -319,6 +388,54 @@ func TestValidateRequiresCredentialsFileMode0600(t *testing.T) {
 				t.Fatalf("Validate() error = %v for mode %04o, want nil", err, tt.mode)
 			}
 		})
+	}
+}
+
+func TestValidateProductionCredentialsAcceptsRegularFileMode0600(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mysql.cnf")
+	if err := os.WriteFile(path, []byte("[client]\nuser=dumpguard\n"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("os.Chmod() error = %v", err)
+	}
+
+	cfg := validConfig()
+	cfg.Credentials.File = path
+	if err := Validate(cfg, nil); err != nil {
+		t.Fatalf("Validate() error = %v, want nil", err)
+	}
+}
+
+func TestValidateProductionCredentialsRejectsRegularFileMode0644(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mysql.cnf")
+	if err := os.WriteFile(path, []byte("[client]\nuser=dumpguard\n"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("os.Chmod() error = %v", err)
+	}
+
+	cfg := validConfig()
+	cfg.Credentials.File = path
+	if err := Validate(cfg, nil); err == nil {
+		t.Fatal("Validate() error = nil, want permission error")
+	}
+}
+
+func TestValidateProductionCredentialsRejectsDirectoryMode0600(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mysql.cnf")
+	if err := os.Mkdir(path, 0o600); err != nil {
+		t.Fatalf("os.Mkdir() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(path, 0o700)
+	})
+
+	cfg := validConfig()
+	cfg.Credentials.File = path
+	if err := Validate(cfg, nil); err == nil {
+		t.Fatal("Validate() error = nil for directory, want regular-file error")
 	}
 }
 

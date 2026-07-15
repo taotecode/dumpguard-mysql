@@ -155,17 +155,43 @@ func Validate(cfg Config, modeLookup func(string) (uint32, error)) error {
 	if cfg.Credentials.File == "" {
 		return nil
 	}
-	if modeLookup == nil {
-		modeLookup = lookupMode
+	if modeLookup != nil {
+		mode, err := modeLookup(cfg.Credentials.File)
+		if err != nil {
+			return errors.New("credentials.file must exist and be readable")
+		}
+		return validateCredentialsMode(mode)
 	}
-	mode, err := modeLookup(cfg.Credentials.File)
+	return validateCredentialsFile(cfg.Credentials.File)
+}
+
+func validateCredentialsFile(path string) error {
+	info, err := os.Stat(path)
 	if err != nil {
 		return errors.New("credentials.file must exist and be readable")
 	}
+	if !info.Mode().IsRegular() {
+		return errors.New("credentials.file must be a regular file")
+	}
+	if err := validateCredentialsMode(uint32(info.Mode().Perm())); err != nil {
+		return err
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return errors.New("credentials.file must be readable")
+	}
+	if err := file.Close(); err != nil {
+		return errors.New("credentials.file could not be closed")
+	}
+
+	return nil
+}
+
+func validateCredentialsMode(mode uint32) error {
 	if mode != 0o600 {
 		return fmt.Errorf("credentials.file permissions must be 0600, got %04o", mode)
 	}
-
 	return nil
 }
 
@@ -176,12 +202,4 @@ func validLogLevel(level string) bool {
 	default:
 		return false
 	}
-}
-
-func lookupMode(path string) (uint32, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	return uint32(info.Mode().Perm()), nil
 }

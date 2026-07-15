@@ -897,6 +897,28 @@ func TestListUsesManifestMarkersFiltersDatabaseSortsAndReportsDamage(t *testing.
 	}
 }
 
+func TestListWithEmptyDatabaseReturnsAllDatabasesNewestFirst(t *testing.T) {
+	root := t.TempDir()
+	oldAt := time.Date(2026, time.July, 14, 12, 30, 0, 0, time.UTC)
+	newAt := oldAt.Add(24 * time.Hour)
+	oldResult := finalizeFixture(t, root, "app", oldAt, "old dump")
+	newResult := finalizeFixture(t, root, "other", newAt, "new dump")
+
+	items, err := New().List(root, "")
+	if err != nil {
+		t.Fatalf("List(all databases) error = %v", err)
+	}
+	want := []Result{newResult, oldResult}
+	if len(items) != len(want) {
+		t.Fatalf("List(all databases) returned %d items, want %d: %#v", len(items), len(want), items)
+	}
+	for index := range want {
+		if items[index].Result != want[index] || !items[index].ChecksumValid {
+			t.Fatalf("List(all databases)[%d] = %#v, want valid result %#v", index, items[index], want[index])
+		}
+	}
+}
+
 func TestListRejectsUnsafeDatabase(t *testing.T) {
 	items, err := New().List(t.TempDir(), "../outside")
 	if err == nil {

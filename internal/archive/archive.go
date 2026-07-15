@@ -330,7 +330,7 @@ func (s *Service) Verify(archivePath string) (Item, error) {
 // List returns committed archives for database, newest first. Complete archives
 // whose contents fail verification remain visible with ChecksumValid false.
 func (s *Service) List(root, database string) ([]Item, error) {
-	if !validDatabaseName(database) {
+	if database != "" && !validDatabaseName(database) {
 		return nil, fmt.Errorf("unsafe database name %q", database)
 	}
 	items := make([]Item, 0)
@@ -341,23 +341,26 @@ func (s *Service) List(root, database string) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	databaseRoot := filepath.Join(canonicalRoot, database)
-	ops := s.effectiveOps()
-	info, err := ops.lstat(databaseRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return items, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("inspect database archive root: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("unsafe symlink in archive hierarchy: %q", databaseRoot)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("database archive path is not a directory: %q", databaseRoot)
+	walkRoot := canonicalRoot
+	if database != "" {
+		walkRoot = filepath.Join(canonicalRoot, database)
+		ops := s.effectiveOps()
+		info, err := ops.lstat(walkRoot)
+		if errors.Is(err, os.ErrNotExist) {
+			return items, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect database archive root: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("unsafe symlink in archive hierarchy: %q", walkRoot)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("database archive path is not a directory: %q", walkRoot)
+		}
 	}
 
-	err = filepath.WalkDir(databaseRoot, func(path string, entry os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}

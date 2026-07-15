@@ -179,6 +179,12 @@ func validateRequest(request Request) error {
 	if request.RetentionDays < 0 {
 		return errors.New("backup retention days must not be negative")
 	}
+	if !request.At.IsZero() {
+		year := request.At.UTC().Year()
+		if year < 1 || year > 9999 {
+			return fmt.Errorf("backup time UTC year must be between 1 and 9999, got %d", year)
+		}
+	}
 	for _, database := range request.Databases {
 		if err := mysql.ValidateIdentifier(database); err != nil {
 			return fmt.Errorf("validate backup database %q: %w", database, err)
@@ -264,10 +270,12 @@ func backupDatabase(
 		return archive.Item{}, databaseError(databaseName, "build dump arguments", err, sensitive)
 	}
 
+	dumpCtx, cancelDump := context.WithCancel(ctx)
+	defer cancelDump()
 	reader, writer := io.Pipe()
 	runDone := make(chan error, 1)
 	go func() {
-		_, runErr := executor.Run(ctx, runner.Command{
+		_, runErr := executor.Run(dumpCtx, runner.Command{
 			Name:            dumpCommandName(client.DumpCommand),
 			Args:            args,
 			Stdout:          writer,
@@ -285,20 +293,24 @@ func backupDatabase(
 	}
 	finalized, finalizeErr := archives.Finalize(request.Root, databaseName, reader, manifest, at)
 	if finalizeErr != nil {
+		cancelDump()
 		_ = reader.CloseWithError(finalizeErr)
 	} else {
 		_ = reader.Close()
 	}
 	runErr := <-runDone
+	cancelDump()
 
 	if finalizeErr != nil {
-		if runErr != nil && errors.Is(finalizeErr, runErr) {
-			return archive.Item{}, databaseError(databaseName, "run mysqldump", runErr, sensitive)
-		}
+		cause := finalizeErr
+		stage := "finalize archive"
 		if runErr != nil {
-			finalizeErr = errors.Join(finalizeErr, runErr)
+			cause = errors.Join(finalizeErr, runErr)
 		}
-		return archive.Item{}, databaseError(databaseName, "finalize archive", finalizeErr, sensitive)
+		if runErr != nil && errors.Is(finalizeErr, runErr) {
+			stage = "run mysqldump"
+		}
+		return archive.Item{}, databaseError(databaseName, stage, cause, sensitive)
 	}
 	if runErr != nil {
 		return archive.Item{}, databaseError(databaseName, "run mysqldump", runErr, sensitive)

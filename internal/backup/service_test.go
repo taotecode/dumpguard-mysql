@@ -277,6 +277,39 @@ func TestBackupValidatesRequestBeforeLockingOrRunning(t *testing.T) {
 	}
 }
 
+func TestBackupRejectsOutOfRangeUTCYearsBeforeLockingOrRunning(t *testing.T) {
+	tests := []struct {
+		name string
+		at   time.Time
+	}{
+		{name: "year zero", at: time.Date(0, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{name: "year above 9999", at: time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &testutil.FakeRunner{}
+			locker := &recordingLocker{handle: &recordingHandle{}}
+			service := NewService(fake, archive.New(), locker)
+
+			_, err := service.Backup(context.Background(), Request{
+				Root:       t.TempDir(),
+				Connection: testConnection("app"),
+				At:         test.at,
+			})
+			if err == nil || !strings.Contains(err.Error(), "UTC year") {
+				t.Fatalf("Backup() error = %v, want UTC-year validation error", err)
+			}
+			if len(locker.paths) != 0 {
+				t.Fatalf("Backup() acquired lock for invalid UTC year: %#v", locker.paths)
+			}
+			if len(fake.Calls) != 0 {
+				t.Fatalf("Backup() ran commands for invalid UTC year: %#v", fake.Calls)
+			}
+		})
+	}
+}
+
 func TestBackupLockContentionReturnsImmediatelyWithoutRunning(t *testing.T) {
 	fake := &testutil.FakeRunner{}
 	locker := &recordingLocker{err: lock.ErrLocked}
@@ -339,6 +372,85 @@ func TestBackupFinalizeConflictDoesNotLeaveRunnerGoroutineBlocked(t *testing.T) 
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Backup() blocked after Finalize conflict")
+	}
+	if got := readGzip(t, existing.Archive); got != "original dump" {
+		t.Fatalf("existing archive = %q, want original contents", got)
+	}
+}
+
+func TestBackupCancelsSilentRunnerWhenFinalizeFailsBeforeReading(t *testing.T) {
+	root := t.TempDir()
+	existing, err := archive.New().Finalize(root, "app", strings.NewReader("original dump"), archive.Manifest{}, backupTestAt)
+	if err != nil {
+		t.Fatalf("seed Finalize() error = %v", err)
+	}
+	runnerStarted := make(chan struct{}, 1)
+	runnerCanceled := make(chan error, 1)
+	fake := successfulBackupRunner("8.0.42", "8.0.42", "unused")
+	fake.Hook = func(ctx context.Context, command runner.Command) (runner.Result, error) {
+		if isServerVersionCommand(command) {
+			return runner.Result{Stdout: "8.0.42\n"}, nil
+		}
+		if isDumpVersionCommand(command) {
+			return runner.Result{Stdout: "8.0.42\n"}, nil
+		}
+		closer, ok := command.Stdout.(io.Closer)
+		if !ok {
+			return runner.Result{}, errors.New("dump stdout is not an io.Closer")
+		}
+		if err := closer.Close(); err != nil {
+			return runner.Result{}, err
+		}
+		runnerStarted <- struct{}{}
+		<-ctx.Done()
+		runnerCanceled <- ctx.Err()
+		return runner.Result{}, ctx.Err()
+	}
+	service := NewService(fake, archive.New(), lock.Noop())
+	ctx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.Backup(ctx, Request{
+			Root:       root,
+			Connection: testConnection("app"),
+			At:         backupTestAt,
+		})
+		done <- err
+	}()
+
+	var backupErr error
+	select {
+	case backupErr = <-done:
+	case <-time.After(500 * time.Millisecond):
+		cancelParent()
+		backupErr = <-done
+		t.Fatalf("Backup() did not cancel the runner after Finalize failed; eventual error = %v", backupErr)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context was canceled by Backup(): %v", ctx.Err())
+	}
+	if !errors.Is(backupErr, os.ErrExist) || !errors.Is(backupErr, context.Canceled) {
+		t.Fatalf("Backup() error = %v, want joined archive conflict and context.Canceled", backupErr)
+	}
+	if !strings.Contains(backupErr.Error(), "finalize archive") {
+		t.Fatalf("Backup() error = %v, want Finalize stage", backupErr)
+	}
+	if got := len(dumpCommands(fake)); got != 1 {
+		t.Fatalf("mysqldump command count = %d, want 1", got)
+	}
+	select {
+	case <-runnerStarted:
+	default:
+		t.Fatal("mysqldump Hook did not start")
+	}
+	select {
+	case observed := <-runnerCanceled:
+		if !errors.Is(observed, context.Canceled) {
+			t.Fatalf("runner context error = %v, want context.Canceled", observed)
+		}
+	default:
+		t.Fatal("mysqldump Hook did not observe dump-context cancellation")
 	}
 	if got := readGzip(t, existing.Archive); got != "original dump" {
 		t.Fatalf("existing archive = %q, want original contents", got)

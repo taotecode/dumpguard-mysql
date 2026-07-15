@@ -163,6 +163,64 @@ func TestFinalizeCreatesPrivateArchiveChecksumAndManifest(t *testing.T) {
 	}
 }
 
+func TestFinalizeRejectsManifestLargerThanLimitWithoutArtifacts(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	manifest := manifestWithEncodedSize(t, "app", at, maxManifestBytes+1)
+	expected := resultFor(root, "app", at)
+
+	result, err := New().Finalize(root, "app", strings.NewReader("dump"), manifest, at)
+	if err == nil {
+		t.Fatal("Finalize() error = nil, want oversized-manifest error")
+	}
+	if !errors.Is(err, ErrManifestTooLarge) {
+		t.Fatalf("Finalize() error = %v, want ErrManifestTooLarge", err)
+	}
+	if got, want := err.Error(), "archive manifest exceeds 1048576 bytes"; got != want {
+		t.Fatalf("Finalize() error = %q, want fixed bounded error %q", got, want)
+	}
+	if result != (Result{}) {
+		t.Fatalf("Finalize() result = %#v, want zero result", result)
+	}
+	for _, path := range []string{expected.Archive, expected.Checksum, expected.Manifest} {
+		assertNotExist(t, path)
+	}
+	entries, readErr := os.ReadDir(filepath.Dir(expected.Archive))
+	if readErr != nil {
+		t.Fatalf("os.ReadDir(archive directory) error = %v", readErr)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".part") {
+			t.Fatalf("Finalize() left temporary file %q after oversized manifest", entry.Name())
+		}
+	}
+}
+
+func TestFinalizeAllowsManifestExactlyAtLimitAndVerify(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	manifest := manifestWithEncodedSize(t, "app", at, maxManifestBytes)
+
+	result, err := New().Finalize(root, "app", strings.NewReader("dump"), manifest, at)
+	if err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	info, err := os.Stat(result.Manifest)
+	if err != nil {
+		t.Fatalf("os.Stat(manifest) error = %v", err)
+	}
+	if got := info.Size(); got != maxManifestBytes {
+		t.Fatalf("manifest size = %d, want %d", got, maxManifestBytes)
+	}
+	item, err := New().Verify(result.Archive)
+	if err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+	if item.Metadata.GTIDExecuted != manifest.GTIDExecuted {
+		t.Fatalf("Verify() GTID length = %d, want %d", len(item.Metadata.GTIDExecuted), len(manifest.GTIDExecuted))
+	}
+}
+
 func TestFinalizeRejectsUnsafeDatabaseWithoutWriting(t *testing.T) {
 	root := t.TempDir()
 	_, err := New().Finalize(root, "../outside", strings.NewReader("dump"), Manifest{}, time.Now())
@@ -959,6 +1017,32 @@ func finalizeFixture(t *testing.T, root, database string, at time.Time, dump str
 		t.Fatalf("Finalize() error = %v", err)
 	}
 	return result
+}
+
+func manifestWithEncodedSize(t *testing.T, database string, at time.Time, size int) Manifest {
+	t.Helper()
+	manifest := Manifest{
+		FormatVersion: 1,
+		Database:      database,
+		CreatedAt:     at.UTC(),
+	}
+	contents, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatalf("json.MarshalIndent(base manifest) error = %v", err)
+	}
+	gtidBytes := size - len(contents) - 1
+	if gtidBytes < 0 {
+		t.Fatalf("manifest target size %d is smaller than encoded base size %d", size, len(contents)+1)
+	}
+	manifest.GTIDExecuted = strings.Repeat("g", gtidBytes)
+	contents, err = json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatalf("json.MarshalIndent(sized manifest) error = %v", err)
+	}
+	if got := len(contents) + 1; got != size {
+		t.Fatalf("encoded manifest size = %d, want %d", got, size)
+	}
+	return manifest
 }
 
 func resultFor(root, database string, at time.Time) Result {

@@ -32,8 +32,11 @@ var (
 	// filename, or archive bytes that do not match the recorded digest.
 	ErrChecksumMismatch = errors.New("archive checksum mismatch")
 	// ErrIncomplete reports an archive missing one or more committed artifacts.
-	ErrIncomplete  = errors.New("archive is incomplete")
-	errRootMissing = errors.New("archive root does not exist")
+	ErrIncomplete = errors.New("archive is incomplete")
+	// ErrManifestTooLarge reports a manifest that cannot be read within the
+	// archive metadata limit.
+	ErrManifestTooLarge = errors.New("archive manifest exceeds 1048576 bytes")
+	errRootMissing      = errors.New("archive root does not exist")
 )
 
 // Manifest records the metadata required to validate and restore an archive.
@@ -223,6 +226,9 @@ func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manif
 		return Result{}, fmt.Errorf("encode manifest: %w", err)
 	}
 	manifestContents = append(manifestContents, '\n')
+	if len(manifestContents) > maxManifestBytes {
+		return Result{}, ErrManifestTooLarge
+	}
 	manifestPart, err := s.writeSyncedPart(directory, filepath.Base(result.Manifest), manifestContents)
 	if manifestPart.path != "" {
 		temporary = append(temporary, manifestPart)

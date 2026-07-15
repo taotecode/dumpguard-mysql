@@ -4,9 +4,11 @@ package restore
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -95,6 +97,8 @@ type Service struct {
 	Archives     *archive.Service
 	PreBackupper PreBackupper
 	TempRoot     string
+	Locker       lock.Locker
+	LockRoot     string
 
 	ops fileOps
 }
@@ -144,6 +148,8 @@ func NewService(executor runner.Executor, archives *archive.Service) *Service {
 		Client:       client,
 		Archives:     archives,
 		PreBackupper: preBackup,
+		Locker:       lock.New(),
+		LockRoot:     defaultRestoreLockRoot(),
 		ops:          defaultFileOps(),
 	}
 }
@@ -160,6 +166,41 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 	if service.Archives == nil {
 		return result, errors.New("restore archive service is nil")
 	}
+	if err := service.validateDependencies(request.CreatePreBackup); err != nil {
+		return result, err
+	}
+	ops := service.effectiveOps()
+	tempRoot, err := resolveRestorePaths(request, service.TempRoot, ops)
+	if err != nil {
+		return result, err
+	}
+	lockPath, err := restoreLockPath(service.LockRoot, request.Database)
+	if err != nil {
+		return result, err
+	}
+	if ctx == nil {
+		return result, errors.New("restore context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return result, service.failure("check context", "", err)
+	}
+	handle, err := service.Locker.Acquire(lockPath)
+	if err != nil {
+		return result, service.failure("acquire restore lock", "", fmt.Errorf("acquire restore lock: %w", err))
+	}
+	if handle == nil {
+		return result, service.failure("acquire restore lock", "", errors.New("acquire restore lock: locker returned a nil handle"))
+	}
+	defer func() {
+		if err := handle.Release(); err != nil {
+			releaseErr := fmt.Errorf("release restore lock: %w", err)
+			if retErr == nil {
+				retErr = service.failure("release restore lock", "", releaseErr)
+			} else {
+				retErr = errors.Join(retErr, releaseErr)
+			}
+		}
+	}()
 
 	verified, err := service.Archives.VerifyContext(ctx, request.Archive)
 	if err != nil {
@@ -181,17 +222,6 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 				request.Database.Name,
 			),
 		)
-	}
-	if err := service.validateDependencies(request.CreatePreBackup); err != nil {
-		return result, err
-	}
-	ops := service.effectiveOps()
-	tempRoot, err := resolveRestorePaths(request, service.TempRoot, ops)
-	if err != nil {
-		return result, err
-	}
-	if err := ctx.Err(); err != nil {
-		return result, service.failure("check context", "", err)
 	}
 
 	if request.CreatePreBackup {
@@ -528,6 +558,9 @@ func (service *Service) validateDependencies(requirePreBackup bool) error {
 	if service.Client.Runner == nil {
 		return errors.New("restore MySQL client runner is nil")
 	}
+	if service.Locker == nil {
+		return errors.New("restore locker is nil")
+	}
 	if requirePreBackup && service.PreBackupper == nil {
 		return errors.New("restore pre-backupper is nil")
 	}
@@ -593,6 +626,85 @@ func resolveRestorePaths(request Request, root string, ops fileOps) (string, err
 		return "", fmt.Errorf("restore temporary root is not a directory: %q", canonical)
 	}
 	return canonical, nil
+}
+
+func defaultRestoreLockRoot() string {
+	root, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		root = filepath.Clean(os.TempDir())
+	}
+	if canonical, err := filepath.EvalSymlinks(root); err == nil {
+		root = canonical
+	}
+	return filepath.Join(filepath.Clean(root), "dumpguard", "restore-locks")
+}
+
+func restoreLockPath(root string, database mysql.Database) (string, error) {
+	canonicalRoot, err := canonicalizeRestoreLockRoot(root)
+	if err != nil {
+		return "", err
+	}
+	host := normalizeRestoreHost(database.Host)
+	port := database.Port
+	if port == 0 {
+		port = 3306
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("restore target port must be between 1 and 65535, got %d", database.Port)
+	}
+	identity := fmt.Sprintf("%s\x00%d\x00%s", host, port, database.Name)
+	digest := sha256.Sum256([]byte(identity))
+	return filepath.Join(canonicalRoot, fmt.Sprintf("%x.lock", digest)), nil
+}
+
+func normalizeRestoreHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return "localhost"
+	}
+	addressText := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if address, err := netip.ParseAddr(addressText); err == nil {
+		return address.Unmap().String()
+	}
+	return host
+}
+
+func canonicalizeRestoreLockRoot(root string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", errors.New("restore lock root must not be empty")
+	}
+	if !filepath.IsAbs(root) {
+		return "", errors.New("restore lock root must be an absolute path")
+	}
+	root = filepath.Clean(root)
+	ancestor := root
+	for {
+		info, err := os.Stat(ancestor)
+		if err == nil {
+			if !info.IsDir() {
+				return "", fmt.Errorf("restore lock root ancestor is not a directory: %q", ancestor)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect restore lock root ancestor %q: %w", ancestor, err)
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", fmt.Errorf("find existing restore lock root ancestor for %q", root)
+		}
+		ancestor = parent
+	}
+	canonicalAncestor, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize restore lock root ancestor: %w", err)
+	}
+	relative, err := filepath.Rel(ancestor, root)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("restore lock root escapes canonical ancestor: %q", root)
+	}
+	return filepath.Join(canonicalAncestor, relative), nil
 }
 
 func extractArchive(ctx context.Context, source io.ReadCloser, sqlFile syncedFile) error {

@@ -13,12 +13,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/taotecode/dumpguard-mysql/internal/archive"
 	"github.com/taotecode/dumpguard-mysql/internal/backup"
+	"github.com/taotecode/dumpguard-mysql/internal/lock"
 	"github.com/taotecode/dumpguard-mysql/internal/mysql"
 	"github.com/taotecode/dumpguard-mysql/internal/runner"
 	"github.com/taotecode/dumpguard-mysql/internal/testutil"
@@ -59,11 +61,190 @@ type restoreObservation struct {
 func TestNewServiceSuppliesProductionDependencies(t *testing.T) {
 	service := NewService(nil, nil)
 
-	if service == nil || service.Runner == nil || service.Client == nil || service.Archives == nil || service.PreBackupper == nil {
+	if service == nil || service.Runner == nil || service.Client == nil || service.Archives == nil || service.PreBackupper == nil || service.Locker == nil {
 		t.Fatalf("NewService(nil, nil) = %#v, want complete production dependencies", service)
 	}
 	if service.Client.Runner != service.Runner {
 		t.Fatal("NewService() MySQL client and restore service use different runners")
+	}
+	if service.LockRoot == "" || !filepath.IsAbs(service.LockRoot) {
+		t.Fatalf("NewService() LockRoot = %q, want non-empty absolute default", service.LockRoot)
+	}
+}
+
+func TestRestoreLockPathUsesNormalizedTargetWithoutSensitiveValues(t *testing.T) {
+	lockRoot := t.TempDir()
+	canonicalLockRoot, err := filepath.EvalSymlinks(lockRoot)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(lock root) error = %v", err)
+	}
+	locker := &restoreRecordingLocker{err: lock.ErrLocked}
+	archivePath := filepath.Join(t.TempDir(), "missing.sql.gz")
+	tests := []struct {
+		database   mysql.Database
+		credential string
+	}{
+		{database: mysql.Database{Host: "", Port: 0, User: "first-user", Name: "app"}, credential: "/secret/first.cnf"},
+		{database: mysql.Database{Host: " LOCALHOST. ", Port: 3306, User: "second-user", Name: "app"}, credential: "/secret/second.cnf"},
+		{database: mysql.Database{Host: "localhost", Port: 3307, User: "first-user", Name: "app"}, credential: "/secret/third.cnf"},
+		{database: mysql.Database{Host: "localhost", Port: 3306, User: "first-user", Name: "other"}, credential: "/secret/fourth.cnf"},
+		{database: mysql.Database{Host: "../../escape\n", Port: 3306, User: "path-user", Name: "app"}, credential: "/secret/path.cnf"},
+	}
+
+	for _, test := range tests {
+		fakeRunner := &testutil.FakeRunner{}
+		service := NewService(fakeRunner, archive.New())
+		service.Locker = locker
+		service.LockRoot = lockRoot
+		service.TempRoot = t.TempDir()
+		service.Client.CredentialFile = test.credential
+
+		_, err := service.Restore(context.Background(), Request{
+			Archive:  archivePath,
+			Database: test.database,
+			At:       restoreTestAt,
+		})
+		if !errors.Is(err, lock.ErrLocked) {
+			t.Fatalf("Restore(%#v) error = %v, want lock.ErrLocked", test.database, err)
+		}
+		if len(fakeRunner.Calls) != 0 {
+			t.Fatalf("Restore(%#v) runner calls = %#v, want none", test.database, fakeRunner.Calls)
+		}
+	}
+
+	if got, want := len(locker.paths), len(tests); got != want {
+		t.Fatalf("restore lock paths = %d, want %d", got, want)
+	}
+	if locker.paths[0] != locker.paths[1] {
+		t.Fatalf("default and explicit localhost lock paths differ: %q != %q", locker.paths[0], locker.paths[1])
+	}
+	if locker.paths[0] == locker.paths[2] || locker.paths[0] == locker.paths[3] || locker.paths[0] == locker.paths[4] {
+		t.Fatalf("distinct restore targets reused lock path: %#v", locker.paths)
+	}
+	for _, path := range locker.paths {
+		if filepath.Dir(path) != canonicalLockRoot {
+			t.Fatalf("restore lock path %q escaped canonical root %q", path, canonicalLockRoot)
+		}
+		base := strings.TrimSuffix(filepath.Base(path), ".lock")
+		if len(base) != 64 || len(base) == len(filepath.Base(path)) || strings.Trim(base, "0123456789abcdef") != "" {
+			t.Fatalf("restore lock basename = %q, want 64 lowercase hex characters plus .lock", filepath.Base(path))
+		}
+		for _, sensitive := range []string{"localhost", "app", "other", "first-user", "second-user", "secret", "escape"} {
+			if strings.Contains(strings.ToLower(path), sensitive) {
+				t.Fatalf("restore lock path %q leaked %q", path, sensitive)
+			}
+		}
+	}
+}
+
+func TestRestoreLockContendsAcrossServicesUntilCleanupAndSeparatesTargets(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	firstRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
+	first := NewService(firstRunner, archives)
+	first.TempRoot = t.TempDir()
+	database := restoreDatabase()
+	database.Host = strings.ToUpper(strings.ReplaceAll(t.Name(), "/", "-")) + ".EXAMPLE.TEST"
+	database.User = "first-user"
+	cleanupStarted := make(chan struct{})
+	allowCleanup := make(chan struct{})
+	var cleanupOnce sync.Once
+	originalRemoveAll := first.ops.removeAll
+	first.ops.removeAll = func(path string) error {
+		cleanupOnce.Do(func() { close(cleanupStarted) })
+		<-allowCleanup
+		return originalRemoveAll(path)
+	}
+	var releaseCleanup sync.Once
+	release := func() { releaseCleanup.Do(func() { close(allowCleanup) }) }
+	defer release()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := first.Restore(context.Background(), Request{
+			Archive:  archived.Archive,
+			Database: database,
+			At:       restoreTestAt,
+		})
+		firstDone <- err
+	}()
+
+	select {
+	case <-cleanupStarted:
+	case err := <-firstDone:
+		t.Fatalf("first Restore() returned before cleanup barrier: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Restore() did not reach cleanup barrier")
+	}
+
+	secondRunner := &testutil.FakeRunner{}
+	second := NewService(secondRunner, archive.New())
+	second.TempRoot = t.TempDir()
+	secondDatabase := database
+	secondDatabase.Host = strings.ToLower(database.Host) + "."
+	secondDatabase.User = "different-user"
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.Restore(context.Background(), Request{
+			Archive:  filepath.Join(t.TempDir(), "missing.sql.gz"),
+			Database: secondDatabase,
+			At:       restoreTestAt,
+		})
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if !errors.Is(err, lock.ErrLocked) {
+			t.Fatalf("second Restore() error = %v, want lock.ErrLocked before archive verification", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Restore() blocked instead of returning lock.ErrLocked")
+	}
+	if len(secondRunner.Calls) != 0 {
+		t.Fatalf("second Restore() runner calls = %#v, want none", secondRunner.Calls)
+	}
+
+	otherRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 2)
+	other := NewService(otherRunner, archives)
+	other.TempRoot = t.TempDir()
+	otherDatabase := database
+	otherDatabase.Host = "different-target.example.test"
+	if _, err := other.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: otherDatabase,
+		At:       restoreTestAt,
+	}); err != nil {
+		t.Fatalf("different-target Restore() error = %v, want no contention", err)
+	}
+
+	release()
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("first Restore() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Restore() did not finish after cleanup release")
+	}
+}
+
+func TestRestoreJoinsLockReleaseErrorWithPrimaryFailure(t *testing.T) {
+	releaseErr := errors.New("injected restore lock release failure")
+	handle := &restoreRecordingHandle{releaseErr: releaseErr}
+	locker := &restoreRecordingLocker{handle: handle}
+	service := NewService(&testutil.FakeRunner{}, archive.New())
+	service.Locker = locker
+	service.LockRoot = t.TempDir()
+	service.TempRoot = t.TempDir()
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:  filepath.Join(t.TempDir(), "missing.sql.gz"),
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, archive.ErrIncomplete) || !errors.Is(err, releaseErr) {
+		t.Fatalf("Restore() error = %v, want archive and lock release errors", err)
+	}
+	if handle.releaseCount != 1 {
+		t.Fatalf("restore lock Release() count = %d, want 1", handle.releaseCount)
 	}
 }
 
@@ -1059,7 +1240,7 @@ func TestRestoreRejectsUnsafeRequestsBeforeSideEffects(t *testing.T) {
 	}
 }
 
-func TestRestoreCancellationStopsInitialArchiveVerificationBeforeMySQL(t *testing.T) {
+func TestRestoreCancellationStopsBeforeInitialArchiveVerificationAndMySQL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1083,8 +1264,8 @@ func TestRestoreCancellationStopsInitialArchiveVerificationBeforeMySQL(t *testin
 			t.Fatalf("Restore() error = %v, want context cancellation before checksum work", err)
 		}
 		var failure *Failure
-		if !errors.As(err, &failure) || failure.Stage != "verify archive" {
-			t.Fatalf("Restore() failure = %#v, want initial archive verification stage", failure)
+		if !errors.As(err, &failure) || failure.Stage != "check context" {
+			t.Fatalf("Restore() failure = %#v, want pre-verification context stage", failure)
 		}
 		if len(fakeRunner.Calls) != 0 {
 			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
@@ -1101,8 +1282,8 @@ func TestRestoreCancellationStopsInitialArchiveVerificationBeforeMySQL(t *testin
 			t.Fatalf("Restore() error = %v, want context.Canceled", err)
 		}
 		var failure *Failure
-		if !errors.As(err, &failure) || failure.Stage != "verify archive" {
-			t.Fatalf("Restore() failure = %#v, want initial archive verification stage", failure)
+		if !errors.As(err, &failure) || failure.Stage != "check context" {
+			t.Fatalf("Restore() failure = %#v, want pre-verification context stage", failure)
 		}
 		if len(fakeRunner.Calls) != 0 {
 			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
@@ -1378,6 +1559,33 @@ type writeErrorSyncedFile struct {
 
 func (file *writeErrorSyncedFile) Write([]byte) (int, error) {
 	return 0, file.writeErr
+}
+
+type restoreRecordingLocker struct {
+	paths  []string
+	handle lock.Handle
+	err    error
+}
+
+func (locker *restoreRecordingLocker) Acquire(path string) (lock.Handle, error) {
+	locker.paths = append(locker.paths, path)
+	if locker.err != nil {
+		return nil, locker.err
+	}
+	if locker.handle == nil {
+		locker.handle = &restoreRecordingHandle{}
+	}
+	return locker.handle, nil
+}
+
+type restoreRecordingHandle struct {
+	releaseErr   error
+	releaseCount int
+}
+
+func (handle *restoreRecordingHandle) Release() error {
+	handle.releaseCount++
+	return handle.releaseErr
 }
 
 func seedRestoreArchive(t *testing.T, sql string) (*archive.Service, archive.Result) {

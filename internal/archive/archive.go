@@ -51,6 +51,9 @@ type Manifest struct {
 	GTIDExecuted    string    `json:"gtid_executed"`
 }
 
+// ManifestProvider returns archive metadata after the dump has been consumed.
+type ManifestProvider func() (Manifest, error)
+
 // Result names the three files that make up one committed archive.
 type Result struct {
 	Archive  string `json:"archive"`
@@ -169,11 +172,23 @@ func Path(root, database string, at time.Time) string {
 // Finalize streams dump into a private gzip archive and atomically publishes
 // its checksum and manifest. The manifest is linked last as the commit marker.
 func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manifest, at time.Time) (_ Result, retErr error) {
+	return s.FinalizeWithManifest(root, database, dump, func() (Manifest, error) {
+		return manifest, nil
+	}, at)
+}
+
+// FinalizeWithManifest streams dump before obtaining its manifest and
+// atomically publishes the archive triplet. The manifest is linked last as the
+// commit marker.
+func (s *Service) FinalizeWithManifest(root, database string, dump io.Reader, provider ManifestProvider, at time.Time) (_ Result, retErr error) {
 	if !validDatabaseName(database) {
 		return Result{}, fmt.Errorf("unsafe database name %q", database)
 	}
 	if dump == nil {
 		return Result{}, errors.New("dump reader is nil")
+	}
+	if provider == nil {
+		return Result{}, errors.New("manifest provider is nil")
 	}
 
 	canonicalRoot, err := s.canonicalRoot(root, true)
@@ -220,6 +235,11 @@ func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manif
 	closeErr := archivePart.Close()
 	if err := errors.Join(copyErr, zipCloseErr, syncErr, closeErr); err != nil {
 		return Result{}, fmt.Errorf("write archive part: %w", err)
+	}
+
+	manifest, err := provider()
+	if err != nil {
+		return Result{}, fmt.Errorf("provide manifest: %w", err)
 	}
 
 	digest, err := digestFile(archivePartOwned.path)
@@ -474,6 +494,12 @@ func (s *Service) Prune(root string, before time.Time) ([]Result, error) {
 // Package-level helpers use a stateless service.
 func Finalize(root, database string, dump io.Reader, manifest Manifest, at time.Time) (Result, error) {
 	return New().Finalize(root, database, dump, manifest, at)
+}
+
+// FinalizeWithManifest streams dump before obtaining its manifest and writes
+// the committed archive triplet.
+func FinalizeWithManifest(root, database string, dump io.Reader, provider ManifestProvider, at time.Time) (Result, error) {
+	return New().FinalizeWithManifest(root, database, dump, provider, at)
 }
 
 // Verify validates one archive using a stateless service.

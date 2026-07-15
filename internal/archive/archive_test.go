@@ -163,6 +163,96 @@ func TestFinalizeCreatesPrivateArchiveChecksumAndManifest(t *testing.T) {
 	}
 }
 
+func TestFinalizeWithManifestCallsProviderOnceAfterDumpEOF(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	dump := &eofObservingReader{reader: strings.NewReader("dump")}
+	inputManifest := Manifest{
+		ServerVersion:   "8.0.42",
+		DumpToolVersion: "mysqldump 8.0.42",
+		BinlogFile:      "mysql-bin.000123",
+		BinlogPosition:  456,
+		GTIDExecuted:    "uuid:1-42",
+	}
+	providerCalls := 0
+
+	result, err := FinalizeWithManifest(root, "app", dump, func() (Manifest, error) {
+		providerCalls++
+		if !dump.eof {
+			return Manifest{}, errors.New("manifest provider called before dump EOF")
+		}
+		return inputManifest, nil
+	}, at)
+	if err != nil {
+		t.Fatalf("FinalizeWithManifest() error = %v", err)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("manifest provider calls = %d, want 1", providerCalls)
+	}
+
+	wantManifest := inputManifest
+	wantManifest.FormatVersion = 1
+	wantManifest.Database = "app"
+	wantManifest.CreatedAt = at
+	if got := readManifestFixture(t, result.Manifest); !reflect.DeepEqual(got, wantManifest) {
+		t.Fatalf("stored manifest = %#v, want %#v", got, wantManifest)
+	}
+}
+
+func TestFinalizeWithManifestProviderErrorCleansPartsWithoutPublishing(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	providerErr := errors.New("injected manifest provider failure")
+	providerCalls := 0
+	expected := resultFor(root, "app", at)
+
+	result, err := New().FinalizeWithManifest(root, "app", strings.NewReader("dump"), func() (Manifest, error) {
+		providerCalls++
+		return Manifest{}, providerErr
+	}, at)
+	if !errors.Is(err, providerErr) {
+		t.Fatalf("FinalizeWithManifest() error = %v, want injected provider error", err)
+	}
+	if result != (Result{}) {
+		t.Fatalf("FinalizeWithManifest() result = %#v, want zero result", result)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("manifest provider calls = %d, want 1", providerCalls)
+	}
+	for _, path := range []string{expected.Archive, expected.Checksum, expected.Manifest} {
+		assertNotExist(t, path)
+	}
+	entries, readErr := os.ReadDir(filepath.Dir(expected.Archive))
+	if readErr != nil {
+		t.Fatalf("os.ReadDir(archive directory) error = %v", readErr)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".part") {
+			t.Fatalf("FinalizeWithManifest() left temporary file %q", entry.Name())
+		}
+	}
+}
+
+func TestFinalizeWithManifestRejectsNilProviderWithoutWriting(t *testing.T) {
+	root := t.TempDir()
+	var provider ManifestProvider
+
+	result, err := New().FinalizeWithManifest(root, "app", strings.NewReader("dump"), provider, time.Now())
+	if err == nil {
+		t.Fatal("FinalizeWithManifest() error = nil, want nil-provider error")
+	}
+	if result != (Result{}) {
+		t.Fatalf("FinalizeWithManifest() result = %#v, want zero result", result)
+	}
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatalf("os.ReadDir(root) error = %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("FinalizeWithManifest() wrote %d root entries for nil provider, want none", len(entries))
+	}
+}
+
 func TestFinalizeRejectsManifestLargerThanLimitWithoutArtifacts(t *testing.T) {
 	root := t.TempDir()
 	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
@@ -1146,6 +1236,11 @@ type failAfterReader struct {
 	done bool
 }
 
+type eofObservingReader struct {
+	reader io.Reader
+	eof    bool
+}
+
 type barrierReader struct {
 	ready chan<- struct{}
 	start <-chan struct{}
@@ -1190,6 +1285,14 @@ func (r *failAfterReader) Read(p []byte) (int, error) {
 		return copy(p, r.data), nil
 	}
 	return 0, r.err
+}
+
+func (r *eofObservingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		r.eof = true
+	}
+	return n, err
 }
 
 func finalizeFixture(t *testing.T, root, database string, at time.Time, dump string) Result {

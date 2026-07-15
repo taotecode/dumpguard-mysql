@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/taotecode/dumpguard-mysql/internal/runner"
@@ -18,13 +19,14 @@ const (
 	defaultMySQLCommand  = "mysql"
 	defaultDumpCommand   = "mysqldump"
 	defaultBinlogCommand = "mysqlbinlog"
+	binlogTimeLayout     = "2006-01-02 15:04:05"
 
 	verifyDatabaseQuery = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"
 )
 
 var (
-	distributionVersionPattern = regexp.MustCompile(`(?i)\bDistrib[[:space:]]+([0-9]+)\.([0-9]+)(?:\.([0-9]+))?`)
-	genericVersionPattern      = regexp.MustCompile(`\b([0-9]+)\.([0-9]+)(?:\.([0-9]+))?`)
+	distributionVersionPattern = regexp.MustCompile(`(?i)\bDistrib[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)\b`)
+	semverVersionPattern       = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 )
 
 // Database identifies a MySQL server and an optional database on that server.
@@ -50,6 +52,20 @@ type Client struct {
 	CredentialFile string
 }
 
+type safeOperationError struct {
+	message         string
+	cause           error
+	sensitiveValues []string
+}
+
+func (err *safeOperationError) Error() string {
+	return runner.RedactText(err.message, err.sensitiveValues)
+}
+
+func (err *safeOperationError) Unwrap() error {
+	return err.cause
+}
+
 // New returns a Client using the official MySQL command names.
 func New(executor runner.Executor) *Client {
 	return &Client{
@@ -67,7 +83,7 @@ func ValidateIdentifier(name string) error {
 		return errors.New("database identifier must not be empty")
 	}
 	for _, character := range name {
-		if character != '_' && !unicode.IsLetter(character) && !unicode.IsDigit(character) {
+		if character > '\uFFFF' || character != '_' && !unicode.IsLetter(character) && !unicode.IsDigit(character) {
 			return fmt.Errorf("database identifier contains unsupported character %q", character)
 		}
 	}
@@ -137,12 +153,23 @@ func (client *Client) BinlogArgs(database Database, from, to string, files []str
 	if err := ValidateIdentifier(database.Name); err != nil {
 		return nil, err
 	}
+	fromTime, ok := parseBinlogTime(from)
+	if !ok {
+		return nil, errors.New("binary log start datetime must use YYYY-MM-DD HH:MM:SS")
+	}
+	toTime, ok := parseBinlogTime(to)
+	if !ok {
+		return nil, errors.New("binary log stop datetime must use YYYY-MM-DD HH:MM:SS")
+	}
+	if !fromTime.Before(toTime) {
+		return nil, errors.New("binary log start datetime must be before stop datetime")
+	}
 	if len(files) == 0 {
 		return nil, errors.New("at least one binary log file is required")
 	}
 	for _, file := range files {
-		if file == "" {
-			return nil, errors.New("binary log file must not be empty")
+		if file == "" || strings.ContainsAny(file, "\x00\r\n") {
+			return nil, errors.New("binary log file contains an unsupported value")
 		}
 	}
 
@@ -153,6 +180,7 @@ func (client *Client) BinlogArgs(database Database, from, to string, files []str
 		"--database="+database.Name,
 		"--base64-output=DECODE-ROWS",
 		"--verbose",
+		"--",
 	)
 	args = append(args, files...)
 	return args, nil
@@ -221,10 +249,14 @@ func (client *Client) ListDatabases(ctx context.Context, database Database) ([]s
 
 	databases := make([]string, 0)
 	for _, line := range strings.Split(output, "\n") {
-		name := strings.TrimSpace(line)
-		if name != "" {
-			databases = append(databases, name)
+		name := strings.TrimSuffix(line, "\r")
+		if name == "" {
+			continue
 		}
+		if err := ValidateIdentifier(name); err != nil {
+			return nil, fmt.Errorf("list databases: invalid database identifier returned: %w", err)
+		}
+		databases = append(databases, name)
 	}
 	return databases, nil
 }
@@ -268,8 +300,11 @@ func (client *Client) run(ctx context.Context, command runner.Command, operation
 	command.SensitiveValues = []string{client.CredentialFile}
 	result, err := client.Runner.Run(ctx, command)
 	if err != nil {
-		message := runner.RedactText(err.Error(), command.SensitiveValues)
-		return result, fmt.Errorf("%s: %s", operation, message)
+		return result, &safeOperationError{
+			message:         fmt.Sprintf("%s: %s", operation, err),
+			cause:           err,
+			sensitiveValues: append([]string(nil), command.SensitiveValues...),
+		}
 	}
 	return result, nil
 }
@@ -284,7 +319,7 @@ func (client *Client) commandName(configured, fallback string) string {
 func parseToolVersion(version string) (major, minor, patch int, ok bool) {
 	match := distributionVersionPattern.FindStringSubmatch(version)
 	if match == nil {
-		match = genericVersionPattern.FindStringSubmatch(version)
+		match = semverVersionPattern.FindStringSubmatch(strings.TrimSpace(version))
 	}
 	if match == nil {
 		return 0, 0, 0, false
@@ -292,13 +327,17 @@ func parseToolVersion(version string) (major, minor, patch int, ok bool) {
 
 	major, majorErr := strconv.Atoi(match[1])
 	minor, minorErr := strconv.Atoi(match[2])
-	patch = 0
-	var patchErr error
-	if match[3] != "" {
-		patch, patchErr = strconv.Atoi(match[3])
-	}
+	patch, patchErr := strconv.Atoi(match[3])
 	if majorErr != nil || minorErr != nil || patchErr != nil {
 		return 0, 0, 0, false
 	}
 	return major, minor, patch, true
+}
+
+func parseBinlogTime(value string) (time.Time, bool) {
+	parsed, err := time.Parse(binlogTimeLayout, value)
+	if err != nil || parsed.Format(binlogTimeLayout) != value {
+		return time.Time{}, false
+	}
+	return parsed, true
 }

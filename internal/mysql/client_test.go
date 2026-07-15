@@ -71,6 +71,7 @@ func TestValidateIdentifierRejectsUnsafeValues(t *testing.T) {
 		"app.name",
 		"app-归档",
 		"app💥",
+		"app𠀀",
 	}
 
 	for _, name := range invalid {
@@ -107,6 +108,7 @@ func TestReplicationMetadataArgSelectsFlagByToolVersion(t *testing.T) {
 		{name: "mysql 5.7", version: "5.7.44", want: "--master-data=2"},
 		{name: "before rename", version: "8.0.25", want: "--master-data=2"},
 		{name: "rename boundary", version: "8.0.26", want: "--source-data=2"},
+		{name: "trimmed semver", version: "  8.0.26 \t", want: "--source-data=2"},
 		{name: "mysql 8.4", version: "8.4.2", want: "--source-data=2"},
 		{name: "future major", version: "9.0.0", want: "--source-data=2"},
 		{
@@ -114,6 +116,14 @@ func TestReplicationMetadataArgSelectsFlagByToolVersion(t *testing.T) {
 			version: "mysqldump  Ver 10.13 Distrib 8.0.42, for Linux (x86_64)",
 			want:    "--source-data=2",
 		},
+		{
+			name:    "unknown distribution does not reuse client version",
+			version: "mysqldump  Ver 10.13 Distrib unknown",
+			want:    "--master-data=2",
+		},
+		{name: "version embedded in noise", version: "prefix 8.0.42 suffix", want: "--master-data=2"},
+		{name: "client version without distribution", version: "mysqldump Ver 10.13", want: "--master-data=2"},
+		{name: "incomplete semver", version: "9.0", want: "--master-data=2"},
 		{name: "unparseable", version: "unknown", want: "--master-data=2"},
 		{name: "empty", version: "", want: "--master-data=2"},
 	}
@@ -226,10 +236,29 @@ func TestBinlogArgsIncludesTimeBoundsAndEachFileAsAnArgument(t *testing.T) {
 		"--database=app",
 		"--base64-output=DECODE-ROWS",
 		"--verbose",
+		"--",
 		"/var/lib/mysql/mysql-bin.000041",
 		"/var/lib/mysql/archive 42.bin",
 	}
 	assertArgs(t, got, want)
+}
+
+func TestBinlogArgsKeepsLeadingDashFilenameAfterOptionTerminator(t *testing.T) {
+	client := testClient(&testutil.FakeRunner{})
+	files := []string{"--read-from-remote-server", "mysql-bin.000041"}
+
+	got, err := client.BinlogArgs(
+		testDatabase("app"),
+		"2026-07-15 01:02:03",
+		"2026-07-15 04:05:06",
+		files,
+	)
+	if err != nil {
+		t.Fatalf("BinlogArgs() error = %v", err)
+	}
+	if gotFiles := got[len(got)-len(files)-1:]; !reflect.DeepEqual(gotFiles, []string{"--", "--read-from-remote-server", "mysql-bin.000041"}) {
+		t.Fatalf("BinlogArgs() trailing file args = %#v, want option terminator before files", gotFiles)
+	}
 }
 
 func TestBinlogArgsRejectsUnsafeDatabaseAndMissingFiles(t *testing.T) {
@@ -245,12 +274,46 @@ func TestBinlogArgsRejectsUnsafeDatabaseAndMissingFiles(t *testing.T) {
 		{name: "nil files", database: "app", files: nil},
 		{name: "empty files", database: "app", files: []string{}},
 		{name: "blank file", database: "app", files: []string{""}},
+		{name: "nul in file", database: "app", files: []string{"mysql-bin.000001\x00ignored"}},
+		{name: "newline in file", database: "app", files: []string{"mysql-bin.000001\n--read-from-remote-server"}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if args, err := client.BinlogArgs(testDatabase(test.database), "from", "to", test.files); err == nil || args != nil {
+			if args, err := client.BinlogArgs(
+				testDatabase(test.database),
+				"2026-07-15 01:02:03",
+				"2026-07-15 04:05:06",
+				test.files,
+			); err == nil || args != nil {
 				t.Fatalf("BinlogArgs() = %#v, %v, want nil args and error", args, err)
+			}
+		})
+	}
+}
+
+func TestBinlogArgsRejectsInvalidTimeBounds(t *testing.T) {
+	tests := []struct {
+		name string
+		from string
+		to   string
+	}{
+		{name: "invalid calendar date", from: "2026-02-30 01:02:03", to: "2026-03-01 04:05:06"},
+		{name: "invalid hour", from: "2026-07-15 24:02:03", to: "2026-07-16 04:05:06"},
+		{name: "non-padded date", from: "2026-7-15 01:02:03", to: "2026-07-15 04:05:06"},
+		{name: "fractional seconds", from: "2026-07-15 01:02:03.5", to: "2026-07-15 04:05:06"},
+		{name: "surrounding whitespace", from: " 2026-07-15 01:02:03", to: "2026-07-15 04:05:06"},
+		{name: "RFC3339 requires PITR conversion", from: "2026-07-15T01:02:03Z", to: "2026-07-15 04:05:06"},
+		{name: "equal bounds", from: "2026-07-15 01:02:03", to: "2026-07-15 01:02:03"},
+		{name: "reversed bounds", from: "2026-07-15 04:05:06", to: "2026-07-15 01:02:03"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := testClient(&testutil.FakeRunner{})
+			args, err := client.BinlogArgs(testDatabase("app"), test.from, test.to, []string{"mysql-bin.000001"})
+			if err == nil || args != nil {
+				t.Fatalf("BinlogArgs(%q, %q) = %#v, %v, want nil args and time-bound error", test.from, test.to, args, err)
 			}
 		})
 	}
@@ -328,15 +391,15 @@ func TestDumpToolVersionRunsConfiguredMysqldumpAndTrimsOutput(t *testing.T) {
 	assertSensitiveCredential(t, command, client.CredentialFile)
 }
 
-func TestListDatabasesTrimsLinesKeepsSystemDatabasesAndIgnoresBlanks(t *testing.T) {
-	fake := &testutil.FakeRunner{Result: runner.Result{Stdout: " information_schema \r\nmysql\n\n app \n"}}
+func TestListDatabasesRemovesLineEndingsKeepsSystemDatabasesAndIgnoresBlanks(t *testing.T) {
+	fake := &testutil.FakeRunner{Result: runner.Result{Stdout: "information_schema\r\nmysql\n\napp\n数据库_2026\r\n"}}
 	client := testClient(fake)
 
 	got, err := client.ListDatabases(context.Background(), testDatabase(""))
 	if err != nil {
 		t.Fatalf("ListDatabases() error = %v", err)
 	}
-	want := []string{"information_schema", "mysql", "app"}
+	want := []string{"information_schema", "mysql", "app", "数据库_2026"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ListDatabases() = %#v, want %#v", got, want)
 	}
@@ -354,7 +417,7 @@ func TestListDatabasesTrimsLinesKeepsSystemDatabasesAndIgnoresBlanks(t *testing.
 }
 
 func TestListDatabasesReturnsEmptySliceForEmptyOutput(t *testing.T) {
-	fake := &testutil.FakeRunner{Result: runner.Result{Stdout: " \r\n\t\n"}}
+	fake := &testutil.FakeRunner{Result: runner.Result{Stdout: "\r\n\n"}}
 	client := testClient(fake)
 
 	got, err := client.ListDatabases(context.Background(), testDatabase(""))
@@ -363,6 +426,32 @@ func TestListDatabasesReturnsEmptySliceForEmptyOutput(t *testing.T) {
 	}
 	if got == nil || len(got) != 0 {
 		t.Fatalf("ListDatabases() = %#v, want non-nil empty slice", got)
+	}
+}
+
+func TestListDatabasesRejectsPaddedOrInvalidReturnedNames(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+	}{
+		{name: "leading padding", output: " app\n"},
+		{name: "trailing padding", output: "app \n"},
+		{name: "unsupported punctuation", output: "app-name\n"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &testutil.FakeRunner{Result: runner.Result{Stdout: test.output}}
+			client := testClient(fake)
+
+			got, err := client.ListDatabases(context.Background(), testDatabase(""))
+			if err == nil {
+				t.Fatalf("ListDatabases() = %#v, nil error; want invalid-name error", got)
+			}
+			if got != nil {
+				t.Fatalf("ListDatabases() = %#v, want nil result on invalid returned name", got)
+			}
+		})
 	}
 }
 
@@ -482,6 +571,64 @@ func TestProbeCommandFailuresDoNotLeakCredentialPath(t *testing.T) {
 			}
 			command := onlyCall(t, fake)
 			assertSensitiveCredential(t, command, client.CredentialFile)
+		})
+	}
+}
+
+func TestProbeErrorsStayRedactedAndPreserveClassification(t *testing.T) {
+	credential := "/secure/dumpguard-client.cnf"
+	exitCause := &runner.ExitError{ExitCode: 2, Stderr: "cannot read " + credential}
+	tests := []struct {
+		name   string
+		cause  error
+		assert func(*testing.T, error)
+	}{
+		{
+			name:  "context canceled",
+			cause: fmt.Errorf("open %s: %w", credential, context.Canceled),
+			assert: func(t *testing.T, err error) {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("errors.Is(%v, context.Canceled) = false", err)
+				}
+			},
+		},
+		{
+			name:  "command not found",
+			cause: fmt.Errorf("cannot run using %s: %w", credential, runner.ErrNotFound),
+			assert: func(t *testing.T, err error) {
+				if !errors.Is(err, runner.ErrNotFound) {
+					t.Fatalf("errors.Is(%v, runner.ErrNotFound) = false", err)
+				}
+			},
+		},
+		{
+			name:  "exit error",
+			cause: exitCause,
+			assert: func(t *testing.T, err error) {
+				var got *runner.ExitError
+				if !errors.As(err, &got) {
+					t.Fatalf("errors.As(%v, *runner.ExitError) = false", err)
+				}
+				if got != exitCause {
+					t.Fatalf("errors.As() cause = %#v, want original %#v", got, exitCause)
+				}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &testutil.FakeRunner{Err: test.cause}
+			client := testClient(fake)
+
+			err := client.Ping(context.Background(), testDatabase("app"))
+			if err == nil {
+				t.Fatal("Ping() error = nil, want classified runner error")
+			}
+			if strings.Contains(err.Error(), credential) {
+				t.Fatalf("Ping() error leaked credential path: %v", err)
+			}
+			test.assert(t, err)
 		})
 	}
 }

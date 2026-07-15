@@ -19,12 +19,15 @@ import (
 )
 
 const (
-	archiveSuffix    = ".sql.gz"
-	checksumSuffix   = ".sha256"
-	manifestSuffix   = ".manifest.json"
-	timestampLayout  = "20060102T150405Z"
-	maxChecksumBytes = 4 * 1024
-	maxManifestBytes = 1 << 20
+	archiveSuffix   = ".sql.gz"
+	checksumSuffix  = ".sha256"
+	manifestSuffix  = ".manifest.json"
+	timestampLayout = "20060102T150405Z"
+
+	// MaxChecksumBytes is the largest checksum sidecar accepted by Verify.
+	MaxChecksumBytes = 4 * 1024
+	// MaxManifestBytes is the largest manifest sidecar accepted by Verify.
+	MaxManifestBytes = 1 << 20
 )
 
 var (
@@ -66,6 +69,7 @@ type Item struct {
 	Result        Result   `json:"result"`
 	Metadata      Manifest `json:"metadata"`
 	ChecksumValid bool     `json:"checksum_valid"`
+	SHA256        string   `json:"sha256"`
 }
 
 type archiveFile interface {
@@ -263,7 +267,7 @@ func (s *Service) FinalizeWithManifest(root, database string, dump io.Reader, pr
 		return Result{}, fmt.Errorf("encode manifest: %w", err)
 	}
 	manifestContents = append(manifestContents, '\n')
-	if len(manifestContents) > maxManifestBytes {
+	if len(manifestContents) > MaxManifestBytes {
 		return Result{}, ErrManifestTooLarge
 	}
 	manifestPart, err := s.writeSyncedPart(directory, filepath.Base(result.Manifest), manifestContents)
@@ -344,6 +348,7 @@ func (s *Service) Verify(archivePath string) (Item, error) {
 	}
 
 	item.ChecksumValid = true
+	item.SHA256 = hex.EncodeToString(wantDigest[:])
 	return item, nil
 }
 
@@ -863,7 +868,7 @@ func artifactByPath(artifacts []ownedFile, path string) ownedFile {
 
 func readChecksum(path string) ([sha256.Size]byte, string, error) {
 	var digest [sha256.Size]byte
-	contents, err := readLimitedFile(path, maxChecksumBytes, "checksum")
+	contents, err := readLimitedFile(path, MaxChecksumBytes, "checksum")
 	if err != nil {
 		return digest, "", err
 	}
@@ -921,7 +926,7 @@ func readAndValidateManifest(result Result) (Manifest, error) {
 
 func readManifest(path string) (Manifest, error) {
 	var manifest Manifest
-	contents, err := readLimitedFile(path, maxManifestBytes, "manifest")
+	contents, err := readLimitedFile(path, MaxManifestBytes, "manifest")
 	if err != nil {
 		return manifest, err
 	}

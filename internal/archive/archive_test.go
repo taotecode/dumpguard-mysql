@@ -18,6 +18,15 @@ import (
 	"time"
 )
 
+func TestExportedMetadataLimitsMatchArchiveValidation(t *testing.T) {
+	if MaxChecksumBytes != 4*1024 {
+		t.Fatalf("MaxChecksumBytes = %d, want %d", MaxChecksumBytes, 4*1024)
+	}
+	if MaxManifestBytes != 1<<20 {
+		t.Fatalf("MaxManifestBytes = %d, want %d", MaxManifestBytes, 1<<20)
+	}
+}
+
 func TestPathUsesUTCDateHierarchyAndFilename(t *testing.T) {
 	at := time.Date(2026, time.July, 15, 20, 30, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 
@@ -256,7 +265,7 @@ func TestFinalizeWithManifestRejectsNilProviderWithoutWriting(t *testing.T) {
 func TestFinalizeRejectsManifestLargerThanLimitWithoutArtifacts(t *testing.T) {
 	root := t.TempDir()
 	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
-	manifest := manifestWithEncodedSize(t, "app", at, maxManifestBytes+1)
+	manifest := manifestWithEncodedSize(t, "app", at, MaxManifestBytes+1)
 	expected := resultFor(root, "app", at)
 
 	result, err := New().Finalize(root, "app", strings.NewReader("dump"), manifest, at)
@@ -289,7 +298,7 @@ func TestFinalizeRejectsManifestLargerThanLimitWithoutArtifacts(t *testing.T) {
 func TestFinalizeAllowsManifestExactlyAtLimitAndVerify(t *testing.T) {
 	root := t.TempDir()
 	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
-	manifest := manifestWithEncodedSize(t, "app", at, maxManifestBytes)
+	manifest := manifestWithEncodedSize(t, "app", at, MaxManifestBytes)
 
 	result, err := New().Finalize(root, "app", strings.NewReader("dump"), manifest, at)
 	if err != nil {
@@ -299,8 +308,8 @@ func TestFinalizeAllowsManifestExactlyAtLimitAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Stat(manifest) error = %v", err)
 	}
-	if got := info.Size(); got != maxManifestBytes {
-		t.Fatalf("manifest size = %d, want %d", got, maxManifestBytes)
+	if got := info.Size(); got != MaxManifestBytes {
+		t.Fatalf("manifest size = %d, want %d", got, MaxManifestBytes)
 	}
 	item, err := New().Verify(result.Archive)
 	if err != nil {
@@ -701,6 +710,10 @@ func TestVerifyReturnsMetadataForValidArchive(t *testing.T) {
 	if !item.ChecksumValid {
 		t.Fatal("Verify().ChecksumValid = false, want true")
 	}
+	wantSHA256 := fmt.Sprintf("%x", sha256.Sum256(readFile(t, result.Archive)))
+	if item.SHA256 != wantSHA256 {
+		t.Fatalf("Verify().SHA256 = %q, want %q", item.SHA256, wantSHA256)
+	}
 	manifest.FormatVersion = 1
 	manifest.Database = "app"
 	manifest.CreatedAt = at
@@ -760,9 +773,12 @@ func TestVerifyDetectsTamperedArchive(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	_, err = New().Verify(result.Archive)
+	item, err := New().Verify(result.Archive)
 	if !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("Verify() error = %v, want ErrChecksumMismatch", err)
+	}
+	if item.SHA256 != "" {
+		t.Fatalf("Verify(tampered).SHA256 = %q, want empty", item.SHA256)
 	}
 }
 
@@ -981,6 +997,9 @@ func TestListUsesManifestMarkersFiltersDatabaseSortsAndReportsDamage(t *testing.
 	}
 	if items[1].Result != oldResult || items[1].ChecksumValid {
 		t.Fatalf("List()[1] = %#v, want damaged oldest result %#v", items[1], oldResult)
+	}
+	if items[0].SHA256 == "" || items[1].SHA256 != "" {
+		t.Fatalf("List() SHA256 values = valid:%q damaged:%q, want valid digest and empty damaged digest", items[0].SHA256, items[1].SHA256)
 	}
 	if !items[0].Metadata.CreatedAt.After(items[1].Metadata.CreatedAt) {
 		t.Fatalf("List() is not sorted by CreatedAt descending: %v then %v", items[0].Metadata.CreatedAt, items[1].Metadata.CreatedAt)

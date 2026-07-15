@@ -100,7 +100,8 @@ type Service struct {
 	Locker       lock.Locker
 	LockRoot     string
 
-	ops fileOps
+	ops                fileOps
+	defaultLockRootErr error
 }
 
 type syncedFile interface {
@@ -143,14 +144,16 @@ func NewService(executor runner.Executor, archives *archive.Service) *Service {
 	client := mysql.New(executor)
 	preBackup := backup.NewService(executor, archives, lock.New())
 	preBackup.Client = client
+	lockRoot, lockRootErr := defaultRestoreLockRoot()
 	return &Service{
-		Runner:       executor,
-		Client:       client,
-		Archives:     archives,
-		PreBackupper: preBackup,
-		Locker:       lock.New(),
-		LockRoot:     defaultRestoreLockRoot(),
-		ops:          defaultFileOps(),
+		Runner:             executor,
+		Client:             client,
+		Archives:           archives,
+		PreBackupper:       preBackup,
+		Locker:             lock.New(),
+		LockRoot:           lockRoot,
+		defaultLockRootErr: lockRootErr,
+		ops:                defaultFileOps(),
 	}
 }
 
@@ -168,6 +171,9 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 	}
 	if err := service.validateDependencies(request.CreatePreBackup); err != nil {
 		return result, err
+	}
+	if service.LockRoot == "" && service.defaultLockRootErr != nil {
+		return result, fmt.Errorf("resolve restore lock root from user cache directory: %w", service.defaultLockRootErr)
 	}
 	ops := service.effectiveOps()
 	tempRoot, err := resolveRestorePaths(request, service.TempRoot, ops)
@@ -628,15 +634,16 @@ func resolveRestorePaths(request Request, root string, ops fileOps) (string, err
 	return canonical, nil
 }
 
-func defaultRestoreLockRoot() string {
-	root, err := filepath.Abs(os.TempDir())
+func defaultRestoreLockRoot() (string, error) {
+	root, err := os.UserCacheDir()
 	if err != nil {
-		root = filepath.Clean(os.TempDir())
+		return "", err
 	}
-	if canonical, err := filepath.EvalSymlinks(root); err == nil {
-		root = canonical
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("make user cache directory absolute: %w", err)
 	}
-	return filepath.Join(filepath.Clean(root), "dumpguard", "restore-locks")
+	return filepath.Join(filepath.Clean(root), "dumpguard", "restore-locks"), nil
 }
 
 func restoreLockPath(root string, database mysql.Database) (string, error) {
@@ -663,8 +670,14 @@ func normalizeRestoreHost(host string) string {
 	if host == "" {
 		return "localhost"
 	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+		return "localhost"
+	}
 	addressText := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	if address, err := netip.ParseAddr(addressText); err == nil {
+		if address.IsLoopback() {
+			return "localhost"
+		}
 		return address.Unmap().String()
 	}
 	return host

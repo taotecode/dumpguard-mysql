@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,7 +43,7 @@ func TestAcquireReturnsErrLockedForSecondHolderImmediately(t *testing.T) {
 }
 
 func TestReleaseIsIdempotent(t *testing.T) {
-	handle, err := lock.Acquire(filepath.Join(t.TempDir(), "dumpguard.lock"))
+	handle, err := lock.Acquire(filepath.Join(t.TempDir(), "locks", "dumpguard.lock"))
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
@@ -56,7 +57,7 @@ func TestReleaseIsIdempotent(t *testing.T) {
 }
 
 func TestReleaseAllowsReacquire(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "dumpguard.lock")
+	path := filepath.Join(t.TempDir(), "locks", "dumpguard.lock")
 	first, err := lock.Acquire(path)
 	if err != nil {
 		t.Fatalf("first Acquire() error = %v", err)
@@ -76,7 +77,8 @@ func TestReleaseAllowsReacquire(t *testing.T) {
 
 func TestAcquireCreatesLockParentWithPrivatePermissions(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "private", "locks")
-	handle, err := lock.Acquire(filepath.Join(parent, "dumpguard.lock"))
+	path := filepath.Join(parent, "dumpguard.lock")
+	handle, err := lock.Acquire(path)
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
@@ -93,10 +95,94 @@ func TestAcquireCreatesLockParentWithPrivatePermissions(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o700 {
 		t.Fatalf("lock parent permissions = %04o, want 0700", got)
 	}
+	lockInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) error = %v", path, err)
+	}
+	if got := lockInfo.Mode().Perm(); got != 0o600 {
+		t.Fatalf("lock file permissions = %04o, want 0600", got)
+	}
+}
+
+func TestAcquireRejectsWeakLockParentPermissions(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatalf("Chmod(%q) error = %v", parent, err)
+	}
+	path := filepath.Join(parent, "dumpguard.lock")
+
+	handle, err := lock.Acquire(path)
+	if err == nil {
+		_ = handle.Release()
+		t.Fatal("Acquire() error = nil, want weak lock-parent rejection")
+	}
+	if !strings.Contains(err.Error(), "0700") {
+		t.Fatalf("Acquire() error = %v, want private-permissions diagnostic", err)
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("weak parent lock file exists or stat failed: %v", statErr)
+	}
+}
+
+func TestAcquireRejectsSymlinkLockParent(t *testing.T) {
+	target := t.TempDir()
+	parent := filepath.Join(t.TempDir(), "linked-locks")
+	if err := os.Symlink(target, parent); err != nil {
+		t.Fatalf("Symlink(%q, %q) error = %v", target, parent, err)
+	}
+	path := filepath.Join(parent, "dumpguard.lock")
+
+	handle, err := lock.Acquire(path)
+	if err == nil {
+		_ = handle.Release()
+		t.Fatal("Acquire() error = nil, want symlink lock-parent rejection")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("Acquire() error = %v, want symlink diagnostic", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(target, "dumpguard.lock")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("symlink target lock file exists or stat failed: %v", statErr)
+	}
+}
+
+func TestAcquireRejectsNonDirectoryLockParent(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(parent, []byte("file"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error = %v", parent, err)
+	}
+
+	handle, err := lock.Acquire(filepath.Join(parent, "dumpguard.lock"))
+	if err == nil {
+		_ = handle.Release()
+		t.Fatal("Acquire() error = nil, want non-directory lock-parent rejection")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "directory") {
+		t.Fatalf("Acquire() error = %v, want non-directory diagnostic", err)
+	}
+}
+
+func TestAcquireRejectsWritableAncestorBeforeCreatingParent(t *testing.T) {
+	ancestor := t.TempDir()
+	if err := os.Chmod(ancestor, 0o777); err != nil {
+		t.Fatalf("Chmod(%q) error = %v", ancestor, err)
+	}
+	parent := filepath.Join(ancestor, "private", "locks")
+
+	handle, err := lock.Acquire(filepath.Join(parent, "dumpguard.lock"))
+	if err == nil {
+		_ = handle.Release()
+		t.Fatal("Acquire() error = nil, want writable-ancestor rejection")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "writable") {
+		t.Fatalf("Acquire() error = %v, want writable-ancestor diagnostic", err)
+	}
+	if _, statErr := os.Lstat(parent); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unsafe parent exists or stat failed: %v", statErr)
+	}
 }
 
 func TestNewLockersContendOnSamePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "dumpguard.lock")
+	path := filepath.Join(t.TempDir(), "locks", "dumpguard.lock")
 	firstLocker := lock.New()
 	secondLocker := lock.New()
 
@@ -123,7 +209,7 @@ func TestNewLockersContendOnSamePath(t *testing.T) {
 func TestNewReturnsLocker(t *testing.T) {
 	var locker lock.Locker = lock.New()
 
-	handle, err := locker.Acquire(filepath.Join(t.TempDir(), "dumpguard.lock"))
+	handle, err := locker.Acquire(filepath.Join(t.TempDir(), "locks", "dumpguard.lock"))
 	if err != nil {
 		t.Fatalf("Locker.Acquire() error = %v", err)
 	}

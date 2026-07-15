@@ -67,8 +67,50 @@ func TestNewServiceSuppliesProductionDependencies(t *testing.T) {
 	if service.Client.Runner != service.Runner {
 		t.Fatal("NewService() MySQL client and restore service use different runners")
 	}
+	if service.defaultLockRootErr != nil {
+		t.Fatalf("NewService() default lock root error = %v", service.defaultLockRootErr)
+	}
 	if service.LockRoot == "" || !filepath.IsAbs(service.LockRoot) {
 		t.Fatalf("NewService() LockRoot = %q, want non-empty absolute default", service.LockRoot)
+	}
+}
+
+func TestDefaultRestoreLockRootIgnoresTMPDIR(t *testing.T) {
+	firstTemp := t.TempDir()
+	secondTemp := t.TempDir()
+	t.Setenv("TMPDIR", firstTemp)
+	first := NewService(&testutil.FakeRunner{}, archive.New())
+	t.Setenv("TMPDIR", secondTemp)
+	second := NewService(&testutil.FakeRunner{}, archive.New())
+
+	if first.LockRoot != second.LockRoot {
+		t.Fatalf("default restore lock roots changed with TMPDIR: %q != %q", first.LockRoot, second.LockRoot)
+	}
+	for _, tempRoot := range []string{firstTemp, secondTemp} {
+		if strings.HasPrefix(first.LockRoot, tempRoot+string(filepath.Separator)) || first.LockRoot == tempRoot {
+			t.Fatalf("default restore lock root %q depends on TMPDIR %q", first.LockRoot, tempRoot)
+		}
+	}
+}
+
+func TestRestoreReportsDefaultLockRootResolutionFailureBeforeAcquiring(t *testing.T) {
+	cacheErr := errors.New("injected user cache directory failure")
+	locker := &restoreRecordingLocker{err: lock.ErrLocked}
+	service := newRestoreTestService(t, &testutil.FakeRunner{}, archive.New())
+	service.Locker = locker
+	service.LockRoot = ""
+	service.defaultLockRootErr = cacheErr
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:  filepath.Join(t.TempDir(), "missing.sql.gz"),
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, cacheErr) || !strings.Contains(err.Error(), "user cache") {
+		t.Fatalf("Restore() error = %v, want diagnostic user-cache error", err)
+	}
+	if len(locker.paths) != 0 {
+		t.Fatalf("Restore() lock paths = %#v, want none after default-root failure", locker.paths)
 	}
 }
 
@@ -89,11 +131,13 @@ func TestRestoreLockPathUsesNormalizedTargetWithoutSensitiveValues(t *testing.T)
 		{database: mysql.Database{Host: "localhost", Port: 3307, User: "first-user", Name: "app"}, credential: "/secret/third.cnf"},
 		{database: mysql.Database{Host: "localhost", Port: 3306, User: "first-user", Name: "other"}, credential: "/secret/fourth.cnf"},
 		{database: mysql.Database{Host: "../../escape\n", Port: 3306, User: "path-user", Name: "app"}, credential: "/secret/path.cnf"},
+		{database: mysql.Database{Host: "127.0.0.1", Port: 3306, User: "ipv4-user", Name: "app"}, credential: "/secret/ipv4.cnf"},
+		{database: mysql.Database{Host: "[::1]", Port: 3306, User: "ipv6-user", Name: "app"}, credential: "/secret/ipv6.cnf"},
 	}
 
 	for _, test := range tests {
 		fakeRunner := &testutil.FakeRunner{}
-		service := NewService(fakeRunner, archive.New())
+		service := isolateRestoreTestService(t, NewService(fakeRunner, archive.New()))
 		service.Locker = locker
 		service.LockRoot = lockRoot
 		service.TempRoot = t.TempDir()
@@ -121,6 +165,9 @@ func TestRestoreLockPathUsesNormalizedTargetWithoutSensitiveValues(t *testing.T)
 	if locker.paths[0] == locker.paths[2] || locker.paths[0] == locker.paths[3] || locker.paths[0] == locker.paths[4] {
 		t.Fatalf("distinct restore targets reused lock path: %#v", locker.paths)
 	}
+	if locker.paths[0] != locker.paths[5] || locker.paths[0] != locker.paths[6] {
+		t.Fatalf("loopback restore targets use different lock paths: %#v", locker.paths)
+	}
 	for _, path := range locker.paths {
 		if filepath.Dir(path) != canonicalLockRoot {
 			t.Fatalf("restore lock path %q escaped canonical root %q", path, canonicalLockRoot)
@@ -141,6 +188,8 @@ func TestRestoreLockContendsAcrossServicesUntilCleanupAndSeparatesTargets(t *tes
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	firstRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
 	first := NewService(firstRunner, archives)
+	sharedLockRoot := filepath.Join(t.TempDir(), "restore-locks")
+	first.LockRoot = sharedLockRoot
 	first.TempRoot = t.TempDir()
 	database := restoreDatabase()
 	database.Host = strings.ToUpper(strings.ReplaceAll(t.Name(), "/", "-")) + ".EXAMPLE.TEST"
@@ -177,6 +226,7 @@ func TestRestoreLockContendsAcrossServicesUntilCleanupAndSeparatesTargets(t *tes
 
 	secondRunner := &testutil.FakeRunner{}
 	second := NewService(secondRunner, archive.New())
+	second.LockRoot = sharedLockRoot
 	second.TempRoot = t.TempDir()
 	secondDatabase := database
 	secondDatabase.Host = strings.ToLower(database.Host) + "."
@@ -204,6 +254,7 @@ func TestRestoreLockContendsAcrossServicesUntilCleanupAndSeparatesTargets(t *tes
 
 	otherRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 2)
 	other := NewService(otherRunner, archives)
+	other.LockRoot = sharedLockRoot
 	other.TempRoot = t.TempDir()
 	otherDatabase := database
 	otherDatabase.Host = "different-target.example.test"
@@ -230,7 +281,7 @@ func TestRestoreJoinsLockReleaseErrorWithPrimaryFailure(t *testing.T) {
 	releaseErr := errors.New("injected restore lock release failure")
 	handle := &restoreRecordingHandle{releaseErr: releaseErr}
 	locker := &restoreRecordingLocker{handle: handle}
-	service := NewService(&testutil.FakeRunner{}, archive.New())
+	service := isolateRestoreTestService(t, NewService(&testutil.FakeRunner{}, archive.New()))
 	service.Locker = locker
 	service.LockRoot = t.TempDir()
 	service.TempRoot = t.TempDir()
@@ -288,7 +339,7 @@ func TestRestoreVerifiesArchiveBeforePreBackupOrMySQL(t *testing.T) {
 			test.tamper(t, result)
 			fakeRunner := &testutil.FakeRunner{}
 			preBackup := &fakePreBackupper{}
-			service := NewService(fakeRunner, archives)
+			service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 			service.PreBackupper = preBackup
 
 			_, err := service.Restore(context.Background(), Request{
@@ -318,7 +369,7 @@ func TestRestoreRejectsArchiveForAnotherDatabaseBeforePreBackupOrMySQL(t *testin
 	archives, archived := seedRestoreArchiveForDatabase(t, "source", restoreTestSQL)
 	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
 	preBackup := &fakePreBackupper{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.PreBackupper = preBackup
 	service.TempRoot = t.TempDir()
 
@@ -354,7 +405,7 @@ func TestRestorePreBackupFailureStopsBeforeMySQLAndPreservesErrorChain(t *testin
 		err:    cause,
 	}
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.Client.CredentialFile = credential
 	service.PreBackupper = preBackup
 
@@ -397,7 +448,7 @@ func TestRestoreCreatesExactlyOnePreBackupWithTargetRequest(t *testing.T) {
 	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 7)
 	preItem := archive.Item{Metadata: archive.Manifest{Database: "app"}, ChecksumValid: true}
 	preBackup := &fakePreBackupper{result: backup.Result{Items: []archive.Item{preItem}}}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.PreBackupper = preBackup
 	service.TempRoot = t.TempDir()
 	database := restoreDatabase()
@@ -436,7 +487,7 @@ func TestRestoreReverifiesArchiveAfterPreBackupBeforeMySQL(t *testing.T) {
 			return backup.Result{}, nil
 		},
 	}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.PreBackupper = preBackup
 	service.TempRoot = t.TempDir()
 
@@ -468,7 +519,7 @@ func TestRestoreRejectsArchiveABABetweenReverifyAndOpen(t *testing.T) {
 	rewriteGzip(t, malicious, "DROP DATABASE app;\n")
 	trustedBackup := archived.Archive + ".trusted"
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	originalLstat := service.ops.lstat
 	lstatSwapped := false
@@ -529,7 +580,7 @@ func TestRestoreRejectsSameInodeArchiveGrowthAtPinnedSize(t *testing.T) {
 		t.Fatalf("os.Lstat(archive) error = %v", err)
 	}
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	var source *observedStatReadCloser
 	service.ops.openRead = func(path string) (statReadCloser, error) {
@@ -579,7 +630,7 @@ func TestRestoreRejectsSameInodeArchiveGrowthAtPinnedSize(t *testing.T) {
 func TestRestoreCleansTemporaryDirectoryAfterSnapshotENOSPC(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	tempRoot := t.TempDir()
 	service.TempRoot = tempRoot
 	originalCreateFile := service.ops.createFile
@@ -612,7 +663,7 @@ func TestRestoreCleansTemporaryDirectoryAfterSnapshotENOSPC(t *testing.T) {
 func TestRestoreCleansTemporaryDirectoryAfterSnapshotCancellation(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, strings.Repeat(restoreTestSQL, 256))
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	tempRoot := t.TempDir()
 	service.TempRoot = tempRoot
 	ctx, cancel := context.WithCancel(context.Background())
@@ -645,7 +696,7 @@ func TestRestoreCleansTemporaryDirectoryAfterSnapshotCancellation(t *testing.T) 
 
 func TestRestoreSnapshotFailureJoinsCleanupError(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
-	service := NewService(&testutil.FakeRunner{}, archives)
+	service := isolateRestoreTestService(t, NewService(&testutil.FakeRunner{}, archives))
 	service.TempRoot = t.TempDir()
 	originalCreateFile := service.ops.createFile
 	service.ops.createFile = func(path string) (syncedFile, error) {
@@ -678,7 +729,7 @@ func TestRestoreRejectsCompleteDifferentTripletAfterInitialVerification(t *testi
 			return backup.Result{}, nil
 		},
 	}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.PreBackupper = preBackup
 	service.TempRoot = t.TempDir()
 
@@ -719,7 +770,7 @@ func TestRestoreRejectsOversizedSnapshotSidecarsBeforeSQLOrMySQL(t *testing.T) {
 			archives, archived := seedRestoreArchive(t, restoreTestSQL)
 			target := test.path(archived)
 			fakeRunner := &testutil.FakeRunner{}
-			service := NewService(fakeRunner, archives)
+			service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 			service.TempRoot = t.TempDir()
 			originalOpen := service.ops.openFile
 			service.ops.openFile = func(path string) (io.ReadCloser, error) {
@@ -764,7 +815,7 @@ func TestRestoreRejectsSnapshotSidecarSymlinkBeforeOpening(t *testing.T) {
 		t.Fatalf("os.WriteFile(external checksum) error = %v", err)
 	}
 	fakeRunner := &testutil.FakeRunner{}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	originalLstat := service.ops.lstat
 	replaced := false
@@ -802,7 +853,7 @@ func TestRestoreSkipsPreBackupWhenDisabled(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
 	preBackup := &fakePreBackupper{err: errors.New("must not be called")}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.PreBackupper = preBackup
 	service.TempRoot = t.TempDir()
 
@@ -827,7 +878,7 @@ func TestRestoreSkipsPreBackupWhenDisabled(t *testing.T) {
 func TestRestoreUsesServerScopeCreateThenTargetImportAndVerify(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 12)
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	service.Client.MySQLCommand = "/opt/mysql/bin/custom-mysql"
 	service.Client.CredentialFile = "/secure/client.cnf"
@@ -887,7 +938,7 @@ func TestRestoreTemporaryArtifactsArePrivateAndRemovedAfterSuccess(t *testing.T)
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 2)
 	tempRoot := t.TempDir()
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = tempRoot
 
 	result, err := service.Restore(context.Background(), Request{
@@ -953,7 +1004,7 @@ func TestRestorePinsCanonicalTempRootBeforeSymlinkRetarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("filepath.EvalSymlinks() error = %v", err)
 	}
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = link
 	var mkdirRoot string
 	service.ops.mkdirTemp = func(root, pattern string) (string, error) {
@@ -1016,7 +1067,7 @@ func TestRestoreExtractionFailuresRetainPrivateSQLWithoutCallingMySQL(t *testing
 		t.Run(test.name, func(t *testing.T) {
 			archives, archived := seedRestoreArchive(t, restoreTestSQL)
 			fakeRunner := &testutil.FakeRunner{}
-			service := NewService(fakeRunner, archives)
+			service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 			service.TempRoot = t.TempDir()
 			service.ops.openPrivate = test.openRead
 
@@ -1085,7 +1136,7 @@ func TestRestoreMySQLAndVerificationFailuresRetainSQLAndErrorChain(t *testing.T)
 				}
 				return runner.Result{}, nil
 			}
-			service := NewService(fakeRunner, archives)
+			service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 			service.Client.CredentialFile = credential
 			service.TempRoot = t.TempDir()
 
@@ -1125,7 +1176,7 @@ func TestRestoreMySQLAndVerificationFailuresRetainSQLAndErrorChain(t *testing.T)
 func TestRestoreCleanupFailureReturnsFailureAndRetainsSQL(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 5)
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	cleanupErr := errors.New("injected cleanup failure")
 	service.ops.removeAll = func(string) error {
@@ -1159,7 +1210,7 @@ func TestRestoreCleanupFailureReturnsFailureAndRetainsSQL(t *testing.T) {
 func TestRestoreCleanupFailureDoesNotClaimAlreadyRemovedSQL(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, restoreTestSQL)
 	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 5)
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	cleanupErr := errors.New("cleanup failed after removing SQL")
 	service.ops.removeAll = func(string) error {
@@ -1222,7 +1273,7 @@ func TestRestoreRejectsUnsafeRequestsBeforeSideEffects(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fakeRunner := &testutil.FakeRunner{}
 			preBackup := &fakePreBackupper{}
-			service := NewService(fakeRunner, archives)
+			service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 			service.PreBackupper = preBackup
 			service.TempRoot = test.tempRoot
 
@@ -1257,7 +1308,7 @@ func TestRestoreCancellationStopsBeforeInitialArchiveVerificationAndMySQL(t *tes
 			t.Fatalf("Close() error = %v", err)
 		}
 		fakeRunner := &testutil.FakeRunner{}
-		service := NewService(fakeRunner, archives)
+		service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 
 		_, err = service.Restore(ctx, Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt})
 		if !errors.Is(err, context.Canceled) || errors.Is(err, archive.ErrChecksumMismatch) {
@@ -1275,7 +1326,7 @@ func TestRestoreCancellationStopsBeforeInitialArchiveVerificationAndMySQL(t *tes
 	t.Run("valid archive returns context cancellation without MySQL", func(t *testing.T) {
 		archives, archived := seedRestoreArchive(t, restoreTestSQL)
 		fakeRunner := &testutil.FakeRunner{}
-		service := NewService(fakeRunner, archives)
+		service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 
 		_, err := service.Restore(ctx, Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt})
 		if !errors.Is(err, context.Canceled) {
@@ -1294,7 +1345,7 @@ func TestRestoreCancellationStopsBeforeInitialArchiveVerificationAndMySQL(t *tes
 func TestRestoreCancellationStopsExtractionAfterFirstChunkBeforeMySQL(t *testing.T) {
 	archives, archived := seedRestoreArchive(t, strings.Repeat(restoreTestSQL, 256))
 	fakeRunner, _ := successfulRestoreRunner(t, strings.Repeat(restoreTestSQL, 256), 1)
-	service := NewService(fakeRunner, archives)
+	service := isolateRestoreTestService(t, NewService(fakeRunner, archives))
 	service.TempRoot = t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	var source *cancelAfterFirstRestoreReadCloser
@@ -1853,4 +1904,16 @@ func containsArgumentPrefix(arguments []string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+func newRestoreTestService(t *testing.T, executor runner.Executor, archives *archive.Service) *Service {
+	t.Helper()
+	return isolateRestoreTestService(t, NewService(executor, archives))
+}
+
+func isolateRestoreTestService(t *testing.T, service *Service) *Service {
+	t.Helper()
+	service.Locker = lock.Noop()
+	service.LockRoot = t.TempDir()
+	return service
 }

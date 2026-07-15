@@ -75,11 +75,14 @@ type archiveFile interface {
 }
 
 type fileOps struct {
-	link       func(string, string) error
-	remove     func(string) error
-	lstat      func(string) (os.FileInfo, error)
-	createTemp func(string, string) (archiveFile, error)
-	syncDir    func(string) error
+	link              func(string, string) error
+	rename            func(string, string) error
+	remove            func(string) error
+	lstat             func(string) (os.FileInfo, error)
+	openRead          func(string) (io.ReadCloser, error)
+	createTemp        func(string, string) (archiveFile, error)
+	newQuarantinePath func(string, string) (string, error)
+	syncDir           func(string) error
 }
 
 type ownedFile struct {
@@ -100,12 +103,17 @@ func New() *Service {
 func defaultFileOps() fileOps {
 	return fileOps{
 		link:   os.Link,
+		rename: os.Rename,
 		remove: os.Remove,
 		lstat:  os.Lstat,
+		openRead: func(path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		},
 		createTemp: func(directory, pattern string) (archiveFile, error) {
 			return os.CreateTemp(directory, pattern)
 		},
-		syncDir: syncDirectory,
+		newQuarantinePath: reserveQuarantinePath,
+		syncDir:           syncDirectory,
 	}
 }
 
@@ -117,14 +125,23 @@ func (s *Service) effectiveOps() fileOps {
 	if s.ops.link == nil {
 		s.ops.link = defaults.link
 	}
+	if s.ops.rename == nil {
+		s.ops.rename = defaults.rename
+	}
 	if s.ops.remove == nil {
 		s.ops.remove = defaults.remove
 	}
 	if s.ops.lstat == nil {
 		s.ops.lstat = defaults.lstat
 	}
+	if s.ops.openRead == nil {
+		s.ops.openRead = defaults.openRead
+	}
 	if s.ops.createTemp == nil {
 		s.ops.createTemp = defaults.createTemp
+	}
+	if s.ops.newQuarantinePath == nil {
+		s.ops.newQuarantinePath = defaults.newQuarantinePath
 	}
 	if s.ops.syncDir == nil {
 		s.ops.syncDir = defaults.syncDir
@@ -302,7 +319,7 @@ func (s *Service) Verify(archivePath string) (Item, error) {
 	if gotDigest != wantDigest {
 		return item, ErrChecksumMismatch
 	}
-	if err := validateGzip(result.Archive); err != nil {
+	if err := s.validateGzip(result.Archive); err != nil {
 		return item, fmt.Errorf("validate gzip stream: %w", err)
 	}
 
@@ -699,12 +716,61 @@ func (s *Service) removeOwned(owned ownedFile) (bool, error) {
 		return false, err
 	}
 	ops := s.effectiveOps()
-	removeErr := ops.remove(owned.path)
-	syncErr := ops.syncDir(filepath.Dir(owned.path))
+	directory := filepath.Dir(owned.path)
+	quarantine, err := ops.newQuarantinePath(directory, ".dumpguard-*.quarantine")
+	if err != nil {
+		return false, fmt.Errorf("reserve quarantine for owned file %q: %w", owned.path, err)
+	}
+	if _, err := ops.lstat(quarantine); err == nil {
+		return false, fmt.Errorf("refuse to overwrite occupied quarantine path %q", quarantine)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect quarantine path %q: %w", quarantine, err)
+	}
+	if err := ops.rename(owned.path, quarantine); err != nil {
+		return false, fmt.Errorf("move owned file %q to quarantine %q: %w", owned.path, quarantine, err)
+	}
+	if err := ops.syncDir(directory); err != nil {
+		return false, fmt.Errorf("sync quarantined owned file retained at %q: %w", quarantine, err)
+	}
+
+	quarantinedInfo, err := ops.lstat(quarantine)
+	if err != nil {
+		return false, fmt.Errorf("inspect quarantined owned file retained at %q: %w", quarantine, err)
+	}
+	quarantinedOwned := quarantinedInfo.Mode()&os.ModeSymlink == 0 && quarantinedInfo.Mode().IsRegular() && os.SameFile(owned.identity, quarantinedInfo)
+	if !quarantinedOwned {
+		if restoreErr := ops.link(quarantine, owned.path); restoreErr != nil {
+			syncErr := ops.syncDir(directory)
+			return false, fmt.Errorf("owned file changed during removal; replacement retained at quarantine %q after restore to %q failed: %w", quarantine, owned.path, errors.Join(restoreErr, syncErr))
+		}
+		removeErr := ops.remove(quarantine)
+		syncErr := ops.syncDir(directory)
+		if err := errors.Join(removeErr, syncErr); err != nil {
+			return false, fmt.Errorf("restore changed owned file %q from quarantine %q: %w", owned.path, quarantine, err)
+		}
+		return false, nil
+	}
+
+	removeErr := ops.remove(quarantine)
+	syncErr := ops.syncDir(directory)
 	if err := errors.Join(removeErr, syncErr); err != nil {
-		return false, fmt.Errorf("remove owned file %q: %w", owned.path, err)
+		return false, fmt.Errorf("remove quarantined owned file %q: %w", quarantine, err)
 	}
 	return true, nil
+}
+
+func reserveQuarantinePath(directory, pattern string) (string, error) {
+	file, err := os.CreateTemp(directory, pattern)
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	closeErr := file.Close()
+	removeErr := os.Remove(path)
+	if err := errors.Join(closeErr, removeErr); err != nil {
+		return "", fmt.Errorf("release quarantine reservation %q: %w", path, err)
+	}
+	return path, nil
 }
 
 func syncDirectory(path string) error {
@@ -788,15 +854,14 @@ func readChecksum(path string) ([sha256.Size]byte, string, error) {
 	return digest, parts[1], nil
 }
 
-func validateGzip(path string) error {
-	file, err := os.Open(path)
+func (s *Service) validateGzip(path string) error {
+	file, err := s.effectiveOps().openRead(path)
 	if err != nil {
 		return err
 	}
 	reader, err := gzip.NewReader(file)
 	if err != nil {
-		_ = file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	_, readErr := io.Copy(io.Discard, reader)
 	readerCloseErr := reader.Close()

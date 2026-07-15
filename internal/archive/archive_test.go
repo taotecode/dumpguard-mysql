@@ -383,20 +383,29 @@ func TestFinalizeRollbackDoesNotDeleteExternallyReplacedPublishedFile(t *testing
 	service := New()
 	expected := resultFor(root, "app", at)
 	syncFailure := errors.New("injected directory sync failure")
+	originalLstat := service.ops.lstat
 	originalSyncDir := service.ops.syncDir
+	rollbackStarted := false
 	replaced := false
 	rollbackSyncs := 0
+	service.ops.lstat = func(path string) (os.FileInfo, error) {
+		info, err := originalLstat(path)
+		if rollbackStarted && path == expected.Archive && err == nil && !replaced {
+			replacement := expected.Archive + ".external"
+			if writeErr := os.WriteFile(replacement, []byte("external replacement"), 0o600); writeErr != nil {
+				return nil, writeErr
+			}
+			if renameErr := os.Rename(replacement, expected.Archive); renameErr != nil {
+				return nil, renameErr
+			}
+			replaced = true
+		}
+		return info, err
+	}
 	service.ops.syncDir = func(directory string) error {
-		if !replaced {
+		if !rollbackStarted {
 			if _, err := os.Lstat(expected.Manifest); err == nil {
-				replacement := expected.Archive + ".external"
-				if err := os.WriteFile(replacement, []byte("external replacement"), 0o600); err != nil {
-					return err
-				}
-				if err := os.Rename(replacement, expected.Archive); err != nil {
-					return err
-				}
-				replaced = true
+				rollbackStarted = true
 				return syncFailure
 			}
 		} else if directory == filepath.Dir(expected.Archive) {
@@ -417,6 +426,15 @@ func TestFinalizeRollbackDoesNotDeleteExternallyReplacedPublishedFile(t *testing
 	}
 	if rollbackSyncs == 0 {
 		t.Fatal("Finalize() rollback did not sync the changed archive directory")
+	}
+	entries, readErr := os.ReadDir(filepath.Dir(expected.Archive))
+	if readErr != nil {
+		t.Fatalf("os.ReadDir(archive directory) error = %v", readErr)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".quarantine") {
+			t.Fatalf("Finalize() left recovered quarantine %q", entry.Name())
+		}
 	}
 }
 
@@ -453,9 +471,11 @@ func TestFinalizeReportsPartWriteCloseAndRemoveFailures(t *testing.T) {
 	closeFailure := errors.New("injected part close failure")
 	removeFailure := errors.New("injected part remove failure")
 	originalCreateTemp := service.ops.createTemp
+	originalRename := service.ops.rename
 	originalRemove := service.ops.remove
 	createCalls := 0
 	faultPath := ""
+	faultQuarantine := ""
 	service.ops.createTemp = func(directory, pattern string) (archiveFile, error) {
 		file, err := originalCreateTemp(directory, pattern)
 		if err != nil {
@@ -468,9 +488,16 @@ func TestFinalizeReportsPartWriteCloseAndRemoveFailures(t *testing.T) {
 		}
 		return file, nil
 	}
+	service.ops.rename = func(from, to string) error {
+		err := originalRename(from, to)
+		if err == nil && from == faultPath {
+			faultQuarantine = to
+		}
+		return err
+	}
 	service.ops.remove = func(path string) error {
 		err := originalRemove(path)
-		if path == faultPath {
+		if path == faultQuarantine {
 			return errors.Join(err, removeFailure)
 		}
 		return err
@@ -751,6 +778,36 @@ func TestVerifyChecksGzipIntegrityAfterChecksum(t *testing.T) {
 	}
 }
 
+func TestVerifyJoinsFileCloseErrorWhenGzipReaderCreationFails(t *testing.T) {
+	result := finalizeFixture(t, t.TempDir(), "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+	if err := os.WriteFile(result.Archive, []byte("not a gzip stream"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(archive) error = %v", err)
+	}
+	rewriteChecksum(t, result)
+	service := New()
+	closeFailure := errors.New("injected gzip file close failure")
+	openCalls := 0
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		openCalls++
+		return &failingCloseReadCloser{ReadCloser: file, closeErr: closeFailure}, nil
+	}
+
+	_, err := service.Verify(result.Archive)
+	if !errors.Is(err, gzip.ErrHeader) {
+		t.Fatalf("Verify() error = %v, want gzip.ErrHeader", err)
+	}
+	if !errors.Is(err, closeFailure) {
+		t.Fatalf("Verify() error = %v, want joined close failure", err)
+	}
+	if openCalls != 1 {
+		t.Fatalf("gzip validation open calls = %d, want 1", openCalls)
+	}
+}
+
 func TestVerifyReturnsErrIncompleteWhenAnyArtifactIsMissing(t *testing.T) {
 	tests := map[string]func(Result) string{
 		"archive":  func(result Result) string { return result.Archive },
@@ -967,6 +1024,100 @@ func TestPruneSyncsDirectoryAfterRemovingArtifacts(t *testing.T) {
 	}
 }
 
+func TestPruneRetainsRacedReplacementWhenQuarantineRestoreConflicts(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, "dump")
+	service := New()
+	originalLstat := service.ops.lstat
+	originalLink := service.ops.link
+	manifestStats := 0
+	replaced := false
+	quarantinePath := ""
+	service.ops.lstat = func(path string) (os.FileInfo, error) {
+		info, err := originalLstat(path)
+		if path == result.Manifest && err == nil {
+			manifestStats++
+			if manifestStats == 2 {
+				replacement := result.Manifest + ".external"
+				if writeErr := os.WriteFile(replacement, []byte("first external replacement"), 0o600); writeErr != nil {
+					return nil, writeErr
+				}
+				if renameErr := os.Rename(replacement, result.Manifest); renameErr != nil {
+					return nil, renameErr
+				}
+				replaced = true
+			}
+		}
+		return info, err
+	}
+	service.ops.link = func(existing, newPath string) error {
+		if replaced && newPath == result.Manifest {
+			quarantinePath = existing
+			if err := os.WriteFile(newPath, []byte("second external replacement"), 0o600); err != nil {
+				return err
+			}
+		}
+		return originalLink(existing, newPath)
+	}
+
+	removed, err := service.Prune(root, at.Add(time.Second))
+	if err == nil {
+		t.Fatalf("Prune() removed = %#v, error = nil; want safe quarantine conflict", removed)
+	}
+	if !replaced {
+		t.Fatal("test did not replace manifest after ownership check")
+	}
+	if quarantinePath == "" {
+		t.Fatalf("Prune() error = %v, want quarantine restore attempt", err)
+	}
+	if !strings.Contains(err.Error(), quarantinePath) {
+		t.Fatalf("Prune() error = %v, want quarantine path %q", err, quarantinePath)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("Prune() removed = %#v, want none after conflict", removed)
+	}
+	if got := string(readFile(t, result.Manifest)); got != "second external replacement" {
+		t.Fatalf("manifest contents = %q, want second external replacement", got)
+	}
+	if got := string(readFile(t, quarantinePath)); got != "first external replacement" {
+		t.Fatalf("quarantine contents = %q, want first external replacement", got)
+	}
+	assertExists(t, result.Archive)
+	assertExists(t, result.Checksum)
+}
+
+func TestPruneDoesNotOverwriteOccupiedQuarantinePath(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, "dump")
+	manifestContents := readFile(t, result.Manifest)
+	occupied := filepath.Join(filepath.Dir(result.Manifest), ".occupied.quarantine")
+	if err := os.WriteFile(occupied, []byte("external quarantine occupant"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(occupied quarantine) error = %v", err)
+	}
+	service := New()
+	service.ops.newQuarantinePath = func(string, string) (string, error) {
+		return occupied, nil
+	}
+
+	removed, err := service.Prune(root, at.Add(time.Second))
+	if err == nil {
+		t.Fatalf("Prune() removed = %#v, error = nil; want occupied-quarantine conflict", removed)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("Prune() removed = %#v, want none", removed)
+	}
+	if got := string(readFile(t, occupied)); got != "external quarantine occupant" {
+		t.Fatalf("occupied quarantine contents = %q, want external occupant", got)
+	}
+	if got := readFile(t, result.Manifest); !bytes.Equal(got, manifestContents) {
+		t.Fatal("Prune() changed manifest when quarantine path was occupied")
+	}
+	assertExists(t, result.Archive)
+	assertExists(t, result.Checksum)
+}
+
 type failAfterReader struct {
 	data []byte
 	err  error
@@ -984,6 +1135,15 @@ type failingWriteArchiveFile struct {
 	archiveFile
 	writeErr error
 	closeErr error
+}
+
+type failingCloseReadCloser struct {
+	io.ReadCloser
+	closeErr error
+}
+
+func (file *failingCloseReadCloser) Close() error {
+	return errors.Join(file.ReadCloser.Close(), file.closeErr)
 }
 
 func (file *failingWriteArchiveFile) Write([]byte) (int, error) {

@@ -38,6 +38,14 @@ func TestPathRejectsUnsafeDatabaseNames(t *testing.T) {
 		"app/child",
 		`app\child`,
 		filepath.Join("..", "app"),
+		"sales\ndata",
+		"sales\rdata",
+		"sales\x00data",
+		"sales\tdata",
+		"sales\x7fdata",
+		"sales\u0085data",
+		"sales\u2028data",
+		"sales\u2029data",
 	}
 
 	for _, database := range tests {
@@ -308,6 +316,25 @@ func TestVerifyReturnsMetadataForValidArchive(t *testing.T) {
 	}
 }
 
+func TestFinalizeAndVerifySupportsDatabaseNameWithInternalDoubleSpaces(t *testing.T) {
+	root := t.TempDir()
+	database := "sales  data"
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	service := New()
+	result, err := service.Finalize(root, database, strings.NewReader("dump"), Manifest{}, at)
+	if err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+
+	item, err := service.Verify(result.Archive)
+	if err != nil {
+		t.Fatalf("Verify() error = %v, want database name with internal double spaces to verify", err)
+	}
+	if item.Metadata.Database != database {
+		t.Fatalf("Verify().Metadata.Database = %q, want %q", item.Metadata.Database, database)
+	}
+}
+
 func TestVerifyAcceptsFinalizeTimestampWithSubsecondPrecision(t *testing.T) {
 	root := t.TempDir()
 	at := time.Date(2026, time.July, 15, 12, 30, 0, 987654321, time.UTC)
@@ -357,6 +384,44 @@ func TestVerifyRejectsChecksumForDifferentFilename(t *testing.T) {
 	_, err := New().Verify(result.Archive)
 	if !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("Verify() error = %v, want ErrChecksumMismatch", err)
+	}
+}
+
+func TestVerifyRejectsMalformedOrMultilineChecksum(t *testing.T) {
+	tests := map[string]func(sum [sha256.Size]byte, basename string) string{
+		"short hash": func(_ [sha256.Size]byte, basename string) string {
+			return strings.Repeat("a", sha256.Size*2-1) + "  " + basename + "\n"
+		},
+		"non hexadecimal hash": func(_ [sha256.Size]byte, basename string) string {
+			return strings.Repeat("z", sha256.Size*2) + "  " + basename + "\n"
+		},
+		"missing final newline": func(sum [sha256.Size]byte, basename string) string {
+			return fmt.Sprintf("%x  %s", sum, basename)
+		},
+		"extra blank line": func(sum [sha256.Size]byte, basename string) string {
+			return fmt.Sprintf("%x  %s\n\n", sum, basename)
+		},
+		"extra forged line": func(sum [sha256.Size]byte, basename string) string {
+			return fmt.Sprintf("%x  %s\n%x  forged.sql.gz\n", sum, basename, sum)
+		},
+		"carriage return line ending": func(sum [sha256.Size]byte, basename string) string {
+			return fmt.Sprintf("%x  %s\r\n", sum, basename)
+		},
+	}
+
+	for name, contents := range tests {
+		t.Run(name, func(t *testing.T) {
+			result := finalizeFixture(t, t.TempDir(), "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+			sum := sha256.Sum256(readFile(t, result.Archive))
+			if err := os.WriteFile(result.Checksum, []byte(contents(sum, filepath.Base(result.Archive))), 0o600); err != nil {
+				t.Fatalf("os.WriteFile(checksum) error = %v", err)
+			}
+
+			_, err := New().Verify(result.Archive)
+			if !errors.Is(err, ErrChecksumMismatch) {
+				t.Fatalf("Verify() error = %v, want ErrChecksumMismatch", err)
+			}
+		})
 	}
 }
 

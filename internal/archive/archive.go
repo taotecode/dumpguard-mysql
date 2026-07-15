@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -397,6 +398,11 @@ func validDatabaseName(database string) bool {
 	if strings.ContainsAny(database, `/\`) || filepath.Clean(database) != database {
 		return false
 	}
+	for _, character := range database {
+		if unicode.IsControl(character) || unicode.In(character, unicode.Zl, unicode.Zp) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -525,12 +531,12 @@ func readChecksum(path string) ([sha256.Size]byte, string, error) {
 	if err != nil {
 		return digest, "", err
 	}
-	if len(contents) == 0 || contents[len(contents)-1] != '\n' {
-		return digest, "", errors.New("checksum line must end with newline")
+	if len(contents) == 0 || contents[len(contents)-1] != '\n' || strings.Count(string(contents), "\n") != 1 {
+		return digest, "", errors.New("checksum must contain exactly one newline-terminated line")
 	}
 	line := string(contents[:len(contents)-1])
-	parts := strings.Split(line, "  ")
-	if len(parts) != 2 || len(parts[0]) != sha256.Size*2 || parts[1] == "" || strings.ContainsAny(parts[1], "\r\n") {
+	parts := strings.SplitN(line, "  ", 2)
+	if len(parts) != 2 || len(parts[0]) != sha256.Size*2 || parts[1] == "" || strings.ContainsRune(line, '\r') {
 		return digest, "", errors.New("malformed checksum line")
 	}
 	decoded, err := hex.DecodeString(parts[0])

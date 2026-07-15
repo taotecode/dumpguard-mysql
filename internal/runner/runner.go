@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -19,10 +20,24 @@ import (
 
 const redactionMarker = "[REDACTED]"
 
+const commandWaitDelay = 750 * time.Millisecond
+
+var (
+	// ErrNotFound identifies a command executable that could not be found.
+	ErrNotFound = errors.New("command not found")
+	// ErrOutput identifies a failure writing command output to a caller writer.
+	ErrOutput = errors.New("command output failed")
+)
+
 var credentialPrefixes = []string{
 	"--password=",
 	"--defaults-extra-file=",
 	"MYSQL_PWD=",
+}
+
+var separatedCredentialOptions = []string{
+	"--password",
+	"--defaults-extra-file",
 }
 
 // Command describes one external process invocation.
@@ -75,21 +90,27 @@ func (executor) Run(ctx context.Context, command Command) (Result, error) {
 	result := Result{ExitCode: -1}
 	sensitiveValues := commandSensitiveValues(command)
 	cmd := exec.CommandContext(ctx, command.Name, command.Args...)
+	configureProcessGroup(cmd)
+	cmd.WaitDelay = commandWaitDelay
 	cmd.Env = command.Env
 	cmd.Dir = command.Dir
 	cmd.Stdin = command.Stdin
 
 	var stdout bytes.Buffer
+	var stdoutWriter *checkedWriter
 	if command.Stdout == nil {
 		cmd.Stdout = &stdout
 	} else {
-		cmd.Stdout = command.Stdout
+		stdoutWriter = &checkedWriter{writer: command.Stdout}
+		cmd.Stdout = stdoutWriter
 	}
 	var stderr bytes.Buffer
+	var stderrWriter *checkedWriter
 	if command.Stderr == nil {
 		cmd.Stderr = &stderr
 	} else {
-		cmd.Stderr = command.Stderr
+		stderrWriter = &checkedWriter{writer: command.Stderr}
+		cmd.Stderr = stderrWriter
 	}
 
 	started := time.Now()
@@ -107,6 +128,9 @@ func (executor) Run(ctx context.Context, command Command) (Result, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return result, fmt.Errorf("command %q interrupted: %w", safeCommandName(command, sensitiveValues), ctxErr)
 	}
+	if outputWriteFailed(stdoutWriter) || outputWriteFailed(stderrWriter) {
+		return result, fmt.Errorf("%w for command %q", ErrOutput, safeCommandName(command, sensitiveValues))
+	}
 
 	var processError *exec.ExitError
 	if errors.As(err, &processError) {
@@ -116,8 +140,8 @@ func (executor) Run(ctx context.Context, command Command) (Result, error) {
 		}
 	}
 
-	if isCommandNotFound(err) {
-		return result, fmt.Errorf("command %q not found", safeCommandName(command, sensitiveValues))
+	if isCommandNotFound(err, command.Dir) {
+		return result, fmt.Errorf("%w: %q", ErrNotFound, safeCommandName(command, sensitiveValues))
 	}
 	return result, fmt.Errorf(
 		"could not start command %q: %s",
@@ -134,10 +158,16 @@ func safeCommandName(command Command, sensitiveValues []string) string {
 	return RedactText(name, sensitiveValues)
 }
 
-func isCommandNotFound(err error) bool {
+func isCommandNotFound(err error, workingDirectory string) bool {
 	var lookupError *exec.Error
 	if errors.As(err, &lookupError) && errors.Is(lookupError.Err, exec.ErrNotFound) {
 		return true
+	}
+	if workingDirectory != "" {
+		info, statErr := os.Stat(workingDirectory)
+		if statErr != nil || !info.IsDir() {
+			return false
+		}
 	}
 
 	var pathError *os.PathError
@@ -206,6 +236,9 @@ func RedactText(value string, sensitiveValues []string) string {
 	for _, prefix := range credentialPrefixes {
 		redacted = redactAssignments(redacted, prefix, sensitiveValues)
 	}
+	for _, option := range separatedCredentialOptions {
+		redacted = redactSeparatedOptions(redacted, option, sensitiveValues)
+	}
 	return redactSensitiveValues(redacted, sensitiveValues)
 }
 
@@ -234,14 +267,25 @@ func credentialValueLength(value string, sensitiveValues []string) int {
 	length := len(value)
 	if value[0] == '\'' || value[0] == '"' {
 		quote := value[0]
+		closingQuote := -1
 		for index := 1; index < len(value); index++ {
 			if value[index] == '\\' && index+1 < len(value) {
 				index++
 				continue
 			}
 			if value[index] == quote {
-				length = index + 1
+				closingQuote = index
 				break
+			}
+		}
+		if closingQuote >= 0 {
+			for index := closingQuote + 1; index < len(value); {
+				r, size := utf8.DecodeRuneInString(value[index:])
+				if unicode.IsSpace(r) {
+					length = index
+					break
+				}
+				index += size
 			}
 		}
 	} else {
@@ -260,6 +304,73 @@ func credentialValueLength(value string, sensitiveValues []string) int {
 		}
 	}
 	return length
+}
+
+func redactSeparatedOptions(value, option string, sensitiveValues []string) string {
+	var redacted strings.Builder
+	for {
+		index := strings.Index(value, option)
+		if index < 0 {
+			redacted.WriteString(value)
+			return redacted.String()
+		}
+
+		optionEnd := index + len(option)
+		if optionEnd >= len(value) {
+			redacted.WriteString(value)
+			return redacted.String()
+		}
+		r, _ := utf8.DecodeRuneInString(value[optionEnd:])
+		if !unicode.IsSpace(r) {
+			redacted.WriteString(value[:optionEnd])
+			value = value[optionEnd:]
+			continue
+		}
+
+		valueStart := optionEnd
+		for valueStart < len(value) {
+			r, size := utf8.DecodeRuneInString(value[valueStart:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			valueStart += size
+		}
+		redacted.WriteString(value[:valueStart])
+		redacted.WriteString(redactionMarker)
+		value = value[valueStart:]
+		value = value[credentialValueLength(value, sensitiveValues):]
+	}
+}
+
+type checkedWriter struct {
+	mu     sync.Mutex
+	writer io.Writer
+	err    error
+}
+
+func (writer *checkedWriter) Write(value []byte) (int, error) {
+	written, err := writer.writer.Write(value)
+	if err == nil && written != len(value) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		writer.mu.Lock()
+		if writer.err == nil {
+			writer.err = err
+		}
+		writer.mu.Unlock()
+	}
+	return written, err
+}
+
+func (writer *checkedWriter) failed() bool {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	return writer.err != nil
+}
+
+func outputWriteFailed(writer *checkedWriter) bool {
+	return writer != nil && writer.failed()
 }
 
 func redactSensitiveValues(value string, sensitiveValues []string) string {

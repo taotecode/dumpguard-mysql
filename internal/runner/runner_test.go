@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -216,6 +217,9 @@ func TestRunCommandNotFoundIsDiagnostic(t *testing.T) {
 	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
 		t.Fatalf("Run() error = %q, want a not-found diagnostic", err)
 	}
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Run() error = %v, want errors.Is(err, ErrNotFound)", err)
+	}
 }
 
 func TestRunMissingWorkingDirectoryIsNotReportedAsMissingCommand(t *testing.T) {
@@ -244,6 +248,9 @@ func TestRunErrorChainDoesNotExposeSensitiveValues(t *testing.T) {
 	_, err := New().Run(context.Background(), command)
 	if err == nil {
 		t.Fatal("Run() error = nil, want writer error")
+	}
+	if !errors.Is(err, ErrOutput) {
+		t.Fatalf("Run() error = %v, want errors.Is(err, ErrOutput)", err)
 	}
 	for current := err; current != nil; current = errors.Unwrap(current) {
 		if strings.Contains(current.Error(), sensitive) {
@@ -318,6 +325,44 @@ func TestRedactTextHidesQuotedCredentialValues(t *testing.T) {
 		if strings.Contains(got, secret) {
 			t.Fatalf("RedactText() = %q, contains quoted credential %q", got, secret)
 		}
+	}
+}
+
+func TestRedactTextHidesSeparatedCredentialOptions(t *testing.T) {
+	input := `connect --password database-secret --defaults-extra-file "/tmp/mysql credentials.cnf" --user=root`
+
+	got := RedactText(input, nil)
+	for _, secret := range []string{"database-secret", "/tmp/mysql credentials.cnf"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("RedactText() = %q, contains separated credential %q", got, secret)
+		}
+	}
+	if !strings.Contains(got, "--user=root") {
+		t.Fatalf("RedactText() = %q, removed following non-sensitive option", got)
+	}
+}
+
+func TestRedactTextHidesQuotedAssignmentTail(t *testing.T) {
+	input := `connect --password="abc"tail-must-not-leak --user=root`
+
+	got := RedactText(input, nil)
+	if strings.Contains(got, "tail-must-not-leak") {
+		t.Fatalf("RedactText() = %q, contains quoted credential tail", got)
+	}
+	if !strings.Contains(got, "--user=root") {
+		t.Fatalf("RedactText() = %q, removed following non-sensitive option", got)
+	}
+}
+
+func TestRedactTextRecognizesUnicodeWhitespace(t *testing.T) {
+	input := "connect --password\u2003unicode-secret\u2003--user=root"
+
+	got := RedactText(input, nil)
+	if strings.Contains(got, "unicode-secret") {
+		t.Fatalf("RedactText() = %q, contains credential after Unicode whitespace", got)
+	}
+	if !strings.Contains(got, "--user=root") {
+		t.Fatalf("RedactText() = %q, removed text after Unicode whitespace", got)
 	}
 }
 
@@ -420,6 +465,32 @@ func TestRunnerHelperProcess(t *testing.T) {
 		_, _ = fmt.Fprint(os.Stderr, strings.Join(values, "\n"))
 		os.Exit(7)
 	case "sleep":
+		time.Sleep(10 * time.Second)
+	case "spawn-descendant-with-pipe":
+		if len(values) != 1 {
+			_, _ = fmt.Fprint(os.Stderr, "missing descendant pid file")
+			os.Exit(2)
+		}
+		descendant := exec.Command(
+			os.Args[0],
+			"-test.run=^TestRunnerHelperProcess$",
+			"--",
+			"descendant-sleep",
+		)
+		descendant.Env = os.Environ()
+		descendant.Stdout = os.Stdout
+		descendant.Stderr = os.Stderr
+		if err := descendant.Start(); err != nil {
+			_, _ = fmt.Fprint(os.Stderr, err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(values[0], []byte(fmt.Sprint(descendant.Process.Pid)), 0o600); err != nil {
+			_ = descendant.Process.Kill()
+			_, _ = fmt.Fprint(os.Stderr, err)
+			os.Exit(2)
+		}
+		time.Sleep(10 * time.Second)
+	case "descendant-sleep":
 		time.Sleep(10 * time.Second)
 	case "streams":
 		_, _ = fmt.Fprint(os.Stdout, "streamed stdout")

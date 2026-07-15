@@ -1,11 +1,13 @@
 package testutil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/taotecode/dumpguard-mysql/internal/runner"
 )
@@ -53,6 +55,92 @@ func TestFakeRunnerReturnsConfiguredResultAndError(t *testing.T) {
 	}
 	if result.Stdout != "partial output" || result.ExitCode != 12 {
 		t.Fatalf("Run() result = %#v, want configured result", result)
+	}
+}
+
+func TestFakeRunnerStreamsConfiguredOutput(t *testing.T) {
+	fake := &FakeRunner{Result: runner.Result{
+		Stdout: "streamed stdout",
+		Stderr: "streamed stderr",
+	}}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	result, err := fake.Run(context.Background(), runner.Command{
+		Name:   "mysql",
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if stdout.String() != "streamed stdout" || stderr.String() != "streamed stderr" {
+		t.Fatalf("streamed output = (%q, %q)", stdout.String(), stderr.String())
+	}
+	if result.Stdout != "" || result.Stderr != "" {
+		t.Fatalf("Run() result output = (%q, %q), want empty streamed fields", result.Stdout, result.Stderr)
+	}
+}
+
+func TestFakeRunnerReturnsErrOutputForWriterFailure(t *testing.T) {
+	fake := &FakeRunner{Result: runner.Result{Stdout: "output"}}
+
+	_, err := fake.Run(context.Background(), runner.Command{
+		Name:   "mysql",
+		Stdout: fakeFailingWriter{err: errors.New("writer failed")},
+	})
+	if !errors.Is(err, runner.ErrOutput) {
+		t.Fatalf("Run() error = %v, want runner.ErrOutput", err)
+	}
+}
+
+func TestFakeRunnerDoesNotWriteEmptyOutput(t *testing.T) {
+	fake := &FakeRunner{}
+
+	_, err := fake.Run(context.Background(), runner.Command{
+		Name:   "mysql",
+		Stdout: fakeFailingWriter{err: errors.New("must not be called")},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want no write for empty output", err)
+	}
+}
+
+func TestFakeRunnerReturnsErrOutputForShortWrite(t *testing.T) {
+	fake := &FakeRunner{Result: runner.Result{Stderr: "output"}}
+
+	_, err := fake.Run(context.Background(), runner.Command{
+		Name:   "mysql",
+		Stderr: fakeShortWriter{},
+	})
+	if !errors.Is(err, runner.ErrOutput) {
+		t.Fatalf("Run() error = %v, want runner.ErrOutput", err)
+	}
+}
+
+func TestFakeRunnerHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := (&FakeRunner{}).Run(ctx, runner.Command{Name: "mysql"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestFakeRunnerPassesContextToHook(t *testing.T) {
+	fake := &FakeRunner{
+		Hook: func(ctx context.Context, _ runner.Command) (runner.Result, error) {
+			<-ctx.Done()
+			return runner.Result{}, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+
+	_, err := fake.Run(ctx, runner.Command{Name: "mysql"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
 	}
 }
 
@@ -116,4 +204,18 @@ func TestFakeRunnerIsSafeForConcurrentUse(t *testing.T) {
 			t.Fatalf("CallCount(%q) = %d, want %d", name, got, goroutines/5)
 		}
 	}
+}
+
+type fakeFailingWriter struct {
+	err error
+}
+
+func (writer fakeFailingWriter) Write([]byte) (int, error) {
+	return 0, writer.err
+}
+
+type fakeShortWriter struct{}
+
+func (fakeShortWriter) Write(value []byte) (int, error) {
+	return len(value) - 1, nil
 }

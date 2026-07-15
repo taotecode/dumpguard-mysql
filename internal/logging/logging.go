@@ -34,17 +34,17 @@ func New(writer io.Writer, format string, sensitiveValues []string) *Logger {
 	}
 }
 
-// Info writes an informational log entry.
-func (logger *Logger) Info(message string, fields map[string]any) {
-	logger.log("INFO", message, fields)
+// Info writes an informational log entry and reports write failures.
+func (logger *Logger) Info(message string, fields map[string]any) error {
+	return logger.log("INFO", message, fields)
 }
 
-// Error writes an error log entry.
-func (logger *Logger) Error(message string, fields map[string]any) {
-	logger.log("ERROR", message, fields)
+// Error writes an error log entry and reports write failures.
+func (logger *Logger) Error(message string, fields map[string]any) error {
+	return logger.log("ERROR", message, fields)
 }
 
-func (logger *Logger) log(level, message string, fields map[string]any) {
+func (logger *Logger) log(level, message string, fields map[string]any) error {
 	message = runner.RedactText(message, logger.sensitiveValues)
 	fields = logger.sanitizeFields(fields)
 
@@ -57,7 +57,14 @@ func (logger *Logger) log(level, message string, fields map[string]any) {
 
 	logger.mu.Lock()
 	defer logger.mu.Unlock()
-	_, _ = logger.writer.Write(entry)
+	written, err := logger.writer.Write(entry)
+	if err != nil {
+		return err
+	}
+	if written != len(entry) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func (logger *Logger) jsonEntry(level, message string, fields map[string]any) []byte {

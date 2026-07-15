@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +19,18 @@ import (
 	"github.com/taotecode/dumpguard-mysql/internal/runner"
 )
 
-const defaultDumpCommand = "mysqldump"
+const (
+	defaultDumpCommand      = "mysqldump"
+	maxRetentionDays        = 366 * 9999
+	maxMetadataCaptureBytes = 2 * 1024 * 1024
+)
+
+var (
+	masterMetadataCandidate = regexp.MustCompile(`(?i)^--[ \t]+CHANGE[ \t]+MASTER[ \t]+TO(?:[ \t]|$)`)
+	masterMetadataLine      = regexp.MustCompile(`(?i)^--[ \t]+CHANGE[ \t]+MASTER[ \t]+TO[ \t]+MASTER_LOG_FILE[ \t]*=[ \t]*'([^'\r\n]+)'[ \t]*,[ \t]*MASTER_LOG_POS[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$`)
+	sourceMetadataCandidate = regexp.MustCompile(`(?i)^--[ \t]+CHANGE[ \t]+REPLICATION[ \t]+SOURCE[ \t]+TO(?:[ \t]|$)`)
+	sourceMetadataLine      = regexp.MustCompile(`(?i)^--[ \t]+CHANGE[ \t]+REPLICATION[ \t]+SOURCE[ \t]+TO[ \t]+SOURCE_LOG_FILE[ \t]*=[ \t]*'([^'\r\n]+)'[ \t]*,[ \t]*SOURCE_LOG_POS[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$`)
+)
 
 // Request describes one backup run. An explicit Databases list takes
 // precedence over Connection.Name; when both are empty, all server databases
@@ -82,6 +96,15 @@ func (service *Service) Backup(ctx context.Context, request Request) (result Res
 	} else {
 		at = at.UTC()
 	}
+	cutoff, err := retentionCutoff(at, request.RetentionDays)
+	if err != nil {
+		return result, err
+	}
+	canonicalRoot, err := canonicalizeBackupRoot(request.Root)
+	if err != nil {
+		return result, err
+	}
+	request.Root = canonicalRoot
 
 	handle, err := locker.Acquire(filepath.Join(request.Root, ".dumpguard.lock"))
 	if err != nil {
@@ -114,7 +137,6 @@ func (service *Service) Backup(ctx context.Context, request Request) (result Res
 	}
 
 	if request.RetentionDays > 0 {
-		cutoff := at.AddDate(0, 0, -request.RetentionDays)
 		pruned, err := archives.Prune(request.Root, cutoff)
 		result.Pruned = pruned
 		if err != nil {
@@ -179,6 +201,9 @@ func validateRequest(request Request) error {
 	if request.RetentionDays < 0 {
 		return errors.New("backup retention days must not be negative")
 	}
+	if request.RetentionDays > maxRetentionDays {
+		return fmt.Errorf("backup retention days must not exceed %d", maxRetentionDays)
+	}
 	if !request.At.IsZero() {
 		year := request.At.UTC().Year()
 		if year < 1 || year > 9999 {
@@ -201,6 +226,39 @@ func validateRequest(request Request) error {
 		}
 	}
 	return nil
+}
+
+func retentionCutoff(at time.Time, retentionDays int) (time.Time, error) {
+	if retentionDays == 0 {
+		return time.Time{}, nil
+	}
+	cutoff := at.AddDate(0, 0, -retentionDays)
+	if cutoff.Year() < 1 || cutoff.After(at) {
+		return time.Time{}, errors.New("backup retention cutoff is outside the supported time range")
+	}
+	return cutoff, nil
+}
+
+func canonicalizeBackupRoot(root string) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("create backup root: %w", err)
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize backup root: %w", err)
+	}
+	canonical, err = filepath.Abs(canonical)
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical backup root: %w", err)
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return "", fmt.Errorf("inspect canonical backup root: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("backup root is not a directory: %q", canonical)
+	}
+	return filepath.Clean(canonical), nil
 }
 
 func resolveDatabases(ctx context.Context, client *mysql.Client, request Request) ([]string, error) {
@@ -273,25 +331,38 @@ func backupDatabase(
 	dumpCtx, cancelDump := context.WithCancel(ctx)
 	defer cancelDump()
 	reader, writer := io.Pipe()
+	metadataCapture := newBoundedMetadataCapture(maxMetadataCaptureBytes)
+	stdout := &closeableWriter{
+		Writer: io.MultiWriter(writer, metadataCapture),
+		close:  writer.Close,
+	}
 	runDone := make(chan error, 1)
 	go func() {
 		_, runErr := executor.Run(dumpCtx, runner.Command{
 			Name:            dumpCommandName(client.DumpCommand),
 			Args:            args,
-			Stdout:          writer,
+			Stdout:          stdout,
 			SensitiveValues: []string{client.CredentialFile},
 		})
 		_ = writer.CloseWithError(runErr)
 		runDone <- runErr
 	}()
 
-	manifest := archive.Manifest{
-		Database:        databaseName,
-		CreatedAt:       at,
-		ServerVersion:   serverVersion,
-		DumpToolVersion: dumpToolVersion,
+	manifestProvider := func() (archive.Manifest, error) {
+		binlogFile, binlogPosition, err := parseReplicationMetadata(metadataCapture.Bytes())
+		if err != nil {
+			return archive.Manifest{}, err
+		}
+		return archive.Manifest{
+			Database:        databaseName,
+			CreatedAt:       at,
+			ServerVersion:   serverVersion,
+			DumpToolVersion: dumpToolVersion,
+			BinlogFile:      binlogFile,
+			BinlogPosition:  binlogPosition,
+		}, nil
 	}
-	finalized, finalizeErr := archives.Finalize(request.Root, databaseName, reader, manifest, at)
+	finalized, finalizeErr := archives.FinalizeWithManifest(request.Root, databaseName, reader, manifestProvider, at)
 	if finalizeErr != nil {
 		cancelDump()
 		_ = reader.CloseWithError(finalizeErr)
@@ -343,6 +414,75 @@ func dumpCommandName(configured string) string {
 		return defaultDumpCommand
 	}
 	return configured
+}
+
+type boundedMetadataCapture struct {
+	bytes []byte
+	limit int
+}
+
+func newBoundedMetadataCapture(limit int) *boundedMetadataCapture {
+	if limit < 0 {
+		limit = 0
+	}
+	return &boundedMetadataCapture{limit: limit}
+}
+
+func (capture *boundedMetadataCapture) Write(value []byte) (int, error) {
+	written := len(value)
+	remaining := capture.limit - len(capture.bytes)
+	if remaining > len(value) {
+		remaining = len(value)
+	}
+	if remaining > 0 {
+		capture.bytes = append(capture.bytes, value[:remaining]...)
+	}
+	return written, nil
+}
+
+func (capture *boundedMetadataCapture) Bytes() []byte {
+	return capture.bytes
+}
+
+type closeableWriter struct {
+	io.Writer
+	close func() error
+}
+
+func (writer *closeableWriter) Close() error {
+	return writer.close()
+}
+
+func parseReplicationMetadata(contents []byte) (string, uint64, error) {
+	var binlogFile string
+	var binlogPosition uint64
+	found := false
+	for _, rawLine := range strings.Split(string(contents), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		var match []string
+		switch {
+		case masterMetadataCandidate.MatchString(line):
+			match = masterMetadataLine.FindStringSubmatch(line)
+		case sourceMetadataCandidate.MatchString(line):
+			match = sourceMetadataLine.FindStringSubmatch(line)
+		default:
+			continue
+		}
+		if match == nil {
+			return "", 0, errors.New("malformed mysqldump replication metadata comment")
+		}
+		position, err := strconv.ParseUint(match[2], 10, 64)
+		if err != nil {
+			return "", 0, fmt.Errorf("parse mysqldump replication position %q: %w", match[2], err)
+		}
+		if found {
+			return "", 0, errors.New("multiple mysqldump replication metadata comments")
+		}
+		found = true
+		binlogFile = match[1]
+		binlogPosition = position
+	}
+	return binlogFile, binlogPosition, nil
 }
 
 type safeOperationError struct {

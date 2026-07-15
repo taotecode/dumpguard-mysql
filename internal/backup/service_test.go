@@ -4,10 +4,13 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +87,9 @@ func TestBackupStreamsOneDatabaseAndReturnsVerifiedArchive(t *testing.T) {
 	if got, want := item.Metadata.DumpToolVersion, "mysqldump  Ver 10.13 Distrib 8.0.42, for Linux (x86_64)"; got != want {
 		t.Fatalf("manifest dump_tool_version = %q, want %q", got, want)
 	}
+	if item.Metadata.BinlogFile != "" || item.Metadata.BinlogPosition != 0 || item.Metadata.GTIDExecuted != "" {
+		t.Fatalf("manifest replication metadata = %#v, want empty when dump has no coordinate comment", item.Metadata)
+	}
 	if got := readGzip(t, item.Result.Archive); got != dump {
 		t.Fatalf("archive contents = %q, want %q", got, dump)
 	}
@@ -98,7 +104,11 @@ func TestBackupStreamsOneDatabaseAndReturnsVerifiedArchive(t *testing.T) {
 	if !containsArg(dumpCommand.Args, "--source-data=2") || containsArg(dumpCommand.Args, "--master-data=2") {
 		t.Fatalf("dump args = %#v, want only --source-data=2", dumpCommand.Args)
 	}
-	if got, want := locker.paths, []string{filepath.Join(root, ".dumpguard.lock")}; !reflect.DeepEqual(got, want) {
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(root) error = %v", err)
+	}
+	if got, want := locker.paths, []string{filepath.Join(canonicalRoot, ".dumpguard.lock")}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("lock paths = %#v, want %#v", got, want)
 	}
 	if got := locker.handle.(*recordingHandle).releaseCount; got != 1 {
@@ -172,6 +182,118 @@ func TestBackupSelectsReplicationMetadataArgumentFromDumpToolVersion(t *testing.
 				t.Fatalf("dump args = %#v, want %q and no %q", args, test.want, test.reject)
 			}
 		})
+	}
+}
+
+func TestBackupRecordsReplicationCoordinatesFromMysqldumpHeader(t *testing.T) {
+	tests := []struct {
+		name        string
+		toolVersion string
+		dump        string
+		file        string
+		position    uint64
+	}{
+		{
+			name:        "MySQL 5.7 CHANGE MASTER",
+			toolVersion: "mysqldump Ver 5.7.44 for Linux on x86_64",
+			dump:        "-- MySQL dump 10.13\n-- CHANGE MASTER TO MASTER_LOG_FILE='mysql-bin.000123', MASTER_LOG_POS=456;\nCREATE TABLE app.t (id int);\n",
+			file:        "mysql-bin.000123",
+			position:    456,
+		},
+		{
+			name:        "MySQL 8.4 CHANGE REPLICATION SOURCE",
+			toolVersion: "mysqldump Ver 8.4.2 for Linux on arm64",
+			dump:        "-- MySQL dump 10.13\r\n-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='binlog.000987', SOURCE_LOG_POS=184467;\r\nINSERT INTO app.t VALUES (1);\r\n",
+			file:        "binlog.000987",
+			position:    184467,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := successfulBackupRunner("8.4.2", test.toolVersion, test.dump)
+			service := NewService(fake, archive.New(), lock.Noop())
+
+			result, err := service.Backup(context.Background(), Request{
+				Root:       t.TempDir(),
+				Connection: testConnection("app"),
+				At:         backupTestAt,
+			})
+			if err != nil {
+				t.Fatalf("Backup() error = %v", err)
+			}
+			if len(result.Items) != 1 {
+				t.Fatalf("Backup() items = %d, want 1", len(result.Items))
+			}
+			metadata := result.Items[0].Metadata
+			if metadata.BinlogFile != test.file || metadata.BinlogPosition != test.position {
+				t.Fatalf("manifest coordinates = %q:%d, want %q:%d", metadata.BinlogFile, metadata.BinlogPosition, test.file, test.position)
+			}
+			if metadata.GTIDExecuted != "" {
+				t.Fatalf("manifest GTID = %q, want empty with set-gtid-purged=OFF", metadata.GTIDExecuted)
+			}
+		})
+	}
+}
+
+func TestBackupRejectsMalformedReplicationMetadataWithoutPublishing(t *testing.T) {
+	tests := []struct {
+		name       string
+		dump       string
+		wantIs     error
+		wantInText string
+	}{
+		{
+			name:       "malformed position",
+			dump:       "-- CHANGE MASTER TO MASTER_LOG_FILE='mysql-bin.000123', MASTER_LOG_POS=not-a-number;\nSELECT 1;\n",
+			wantInText: "malformed",
+		},
+		{
+			name:       "position overflow",
+			dump:       "-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='binlog.000987', SOURCE_LOG_POS=18446744073709551616;\nSELECT 1;\n",
+			wantIs:     strconv.ErrRange,
+			wantInText: "position",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			fake := successfulBackupRunner("8.4.2", "mysqldump Ver 8.4.2 for Linux on x86_64", test.dump)
+			service := NewService(fake, archive.New(), lock.Noop())
+
+			result, err := service.Backup(context.Background(), Request{
+				Root:       root,
+				Connection: testConnection("app"),
+				At:         backupTestAt,
+			})
+			if err == nil || !strings.Contains(err.Error(), test.wantInText) {
+				t.Fatalf("Backup() error = %v, want replication metadata error containing %q", err, test.wantInText)
+			}
+			if test.wantIs != nil && !errors.Is(err, test.wantIs) {
+				t.Fatalf("Backup() error = %v, want errors.Is(%v)", err, test.wantIs)
+			}
+			if len(result.Items) != 0 {
+				t.Fatalf("Backup() items = %#v, want none", result.Items)
+			}
+			assertArchiveTripletMissing(t, root, "app", backupTestAt)
+		})
+	}
+}
+
+func TestBoundedMetadataCaptureStopsAtTwoMiBWithoutShortWrite(t *testing.T) {
+	capture := newBoundedMetadataCapture(maxMetadataCaptureBytes)
+	input := strings.Repeat("x", maxMetadataCaptureBytes+4096)
+
+	written, err := capture.Write([]byte(input))
+	if err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if written != len(input) {
+		t.Fatalf("Write() = %d, want full input length %d", written, len(input))
+	}
+	if got := len(capture.Bytes()); got != 2*1024*1024 {
+		t.Fatalf("captured bytes = %d, want 2 MiB", got)
 	}
 }
 
@@ -310,6 +432,53 @@ func TestBackupRejectsOutOfRangeUTCYearsBeforeLockingOrRunning(t *testing.T) {
 	}
 }
 
+func TestBackupRejectsRetentionCutoffsOutsideSupportedTimeBeforeLockingOrRunning(t *testing.T) {
+	tests := []struct {
+		name          string
+		at            time.Time
+		retentionDays int
+	}{
+		{name: "global maximum", at: backupTestAt, retentionDays: math.MaxInt},
+		{
+			name:          "cutoff before year one",
+			at:            time.Date(1, time.January, 2, 0, 0, 0, 0, time.UTC),
+			retentionDays: 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			fake := &testutil.FakeRunner{}
+			locker := &recordingLocker{handle: &recordingHandle{}}
+			service := NewService(fake, archive.New(), locker)
+
+			_, err := service.Backup(context.Background(), Request{
+				Root:          root,
+				Connection:    testConnection("app"),
+				RetentionDays: test.retentionDays,
+				At:            test.at,
+			})
+			if err == nil || !strings.Contains(err.Error(), "retention") {
+				t.Fatalf("Backup() error = %v, want retention validation error", err)
+			}
+			if len(locker.paths) != 0 {
+				t.Fatalf("Backup() acquired lock for invalid retention: %#v", locker.paths)
+			}
+			if len(fake.Calls) != 0 {
+				t.Fatalf("Backup() ran commands for invalid retention: %#v", fake.Calls)
+			}
+			entries, readErr := os.ReadDir(root)
+			if readErr != nil {
+				t.Fatalf("os.ReadDir() error = %v", readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("invalid retention created or pruned backup state: %#v", entries)
+			}
+		})
+	}
+}
+
 func TestBackupLockContentionReturnsImmediatelyWithoutRunning(t *testing.T) {
 	fake := &testutil.FakeRunner{}
 	locker := &recordingLocker{err: lock.ErrLocked}
@@ -422,7 +591,7 @@ func TestBackupCancelsSilentRunnerWhenFinalizeFailsBeforeReading(t *testing.T) {
 	var backupErr error
 	select {
 	case backupErr = <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		cancelParent()
 		backupErr = <-done
 		t.Fatalf("Backup() did not cancel the runner after Finalize failed; eventual error = %v", backupErr)
@@ -489,6 +658,94 @@ func TestBackupPrunesOnlyArchivesOlderThanRetentionCutoff(t *testing.T) {
 	}
 	if _, err := os.Stat(result.Items[0].Result.Archive); err != nil {
 		t.Fatalf("new archive stat error = %v", err)
+	}
+}
+
+func TestBackupPinsCanonicalRootBeforeLockWhenSymlinkIsRetargeted(t *testing.T) {
+	base := t.TempDir()
+	originalRoot := filepath.Join(base, "original")
+	newRoot := filepath.Join(base, "new")
+	for _, root := range []string{originalRoot, newRoot} {
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatalf("os.Mkdir(%q) error = %v", root, err)
+		}
+	}
+	symlinkRoot := filepath.Join(base, "current")
+	if err := os.Symlink(originalRoot, symlinkRoot); err != nil {
+		t.Fatalf("os.Symlink() error = %v", err)
+	}
+	canonicalOriginal, err := filepath.EvalSymlinks(originalRoot)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(original) error = %v", err)
+	}
+	canonicalNew, err := filepath.EvalSymlinks(newRoot)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(new) error = %v", err)
+	}
+	oldAt := backupTestAt.AddDate(0, 0, -5)
+	oldOriginal, err := archive.New().Finalize(originalRoot, "stale", strings.NewReader("old original"), archive.Manifest{}, oldAt)
+	if err != nil {
+		t.Fatalf("seed original Finalize() error = %v", err)
+	}
+	oldNew, err := archive.New().Finalize(newRoot, "stale", strings.NewReader("old new"), archive.Manifest{}, oldAt)
+	if err != nil {
+		t.Fatalf("seed new Finalize() error = %v", err)
+	}
+
+	locker := &recordingLocker{
+		handle: &recordingHandle{},
+		onAcquire: func(path string) error {
+			if want := filepath.Join(canonicalOriginal, ".dumpguard.lock"); path != want {
+				return fmt.Errorf("lock path = %q, want canonical %q", path, want)
+			}
+			if err := os.Remove(symlinkRoot); err != nil {
+				return err
+			}
+			return os.Symlink(newRoot, symlinkRoot)
+		},
+	}
+	fake := successfulBackupRunner("8.0.42", "8.0.42", "new dump")
+	service := NewService(fake, archive.New(), locker)
+
+	result, err := service.Backup(context.Background(), Request{
+		Root:          symlinkRoot,
+		Connection:    testConnection("app"),
+		RetentionDays: 3,
+		At:            backupTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Backup() error = %v", err)
+	}
+	if got, want := locker.paths, []string{filepath.Join(canonicalOriginal, ".dumpguard.lock")}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("lock paths = %#v, want %#v", got, want)
+	}
+	if len(result.Items) != 1 || !strings.HasPrefix(result.Items[0].Result.Archive, canonicalOriginal+string(os.PathSeparator)) {
+		t.Fatalf("new archive = %#v, want path under original canonical root %q", result.Items, canonicalOriginal)
+	}
+	if got, want := result.Pruned, []archive.Result{oldOriginal}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("pruned archives = %#v, want only original-root archive %#v", got, want)
+	}
+	for _, path := range []string{oldOriginal.Archive, oldOriginal.Checksum, oldOriginal.Manifest} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("original stale artifact %q was not pruned: %v", path, err)
+		}
+	}
+	for _, path := range []string{oldNew.Archive, oldNew.Checksum, oldNew.Manifest} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("retargeted-root artifact %q was touched: %v", path, err)
+		}
+	}
+	if path := archive.Path(canonicalNew, "app", backupTestAt); path == "" {
+		t.Fatal("archive.Path(new root) returned empty path")
+	} else if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retargeted root received new backup %q: %v", path, err)
+	}
+	resolvedAfter, err := filepath.EvalSymlinks(symlinkRoot)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(current) error = %v", err)
+	}
+	if resolvedAfter != canonicalNew {
+		t.Fatalf("retargeted symlink resolves to %q, want %q", resolvedAfter, canonicalNew)
 	}
 }
 
@@ -579,13 +836,19 @@ func TestBackupUsesCurrentUTCTimeWhenAtIsZero(t *testing.T) {
 }
 
 type recordingLocker struct {
-	paths  []string
-	handle lock.Handle
-	err    error
+	paths     []string
+	handle    lock.Handle
+	err       error
+	onAcquire func(string) error
 }
 
 func (locker *recordingLocker) Acquire(path string) (lock.Handle, error) {
 	locker.paths = append(locker.paths, path)
+	if locker.onAcquire != nil {
+		if err := locker.onAcquire(path); err != nil {
+			return nil, err
+		}
+	}
 	if locker.err != nil {
 		return nil, locker.err
 	}

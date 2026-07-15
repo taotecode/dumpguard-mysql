@@ -341,8 +341,11 @@ func (s *Service) VerifyContext(ctx context.Context, archivePath string) (Item, 
 		return item, err
 	}
 
-	wantDigest, checksumFilename, err := readChecksumContext(ctx, result.Checksum)
+	wantDigest, checksumFilename, err := readChecksumContextWithOpen(ctx, result.Checksum, s.effectiveOps().openRead)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return item, fmt.Errorf("read archive checksum: %w", err)
+		}
 		return item, fmt.Errorf("%w: %v", ErrChecksumMismatch, err)
 	}
 	if checksumFilename != filepath.Base(result.Archive) {
@@ -898,8 +901,18 @@ func readChecksum(path string) ([sha256.Size]byte, string, error) {
 }
 
 func readChecksumContext(ctx context.Context, path string) ([sha256.Size]byte, string, error) {
+	return readChecksumContextWithOpen(ctx, path, func(path string) (io.ReadCloser, error) {
+		return os.Open(path)
+	})
+}
+
+func readChecksumContextWithOpen(
+	ctx context.Context,
+	path string,
+	openRead func(string) (io.ReadCloser, error),
+) ([sha256.Size]byte, string, error) {
 	var digest [sha256.Size]byte
-	contents, err := readLimitedFileContext(ctx, path, MaxChecksumBytes, "checksum")
+	contents, err := readLimitedFileContextWithOpen(ctx, path, MaxChecksumBytes, "checksum", openRead)
 	if err != nil {
 		return digest, "", err
 	}
@@ -994,7 +1007,19 @@ func readLimitedFile(path string, maximum int, label string) ([]byte, error) {
 }
 
 func readLimitedFileContext(ctx context.Context, path string, maximum int, label string) ([]byte, error) {
-	file, err := os.Open(path)
+	return readLimitedFileContextWithOpen(ctx, path, maximum, label, func(path string) (io.ReadCloser, error) {
+		return os.Open(path)
+	})
+}
+
+func readLimitedFileContextWithOpen(
+	ctx context.Context,
+	path string,
+	maximum int,
+	label string,
+	openRead func(string) (io.ReadCloser, error),
+) ([]byte, error) {
+	file, err := openRead(path)
 	if err != nil {
 		return nil, err
 	}

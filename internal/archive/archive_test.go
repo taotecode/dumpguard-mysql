@@ -732,12 +732,14 @@ func TestVerifyContextCancelsArchiveHashAfterFirstChunk(t *testing.T) {
 	openCalls := 0
 	var source *cancelAfterFirstReadCloser
 	service.ops.openRead = func(path string) (io.ReadCloser, error) {
-		openCalls++
 		file, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		if openCalls == 1 {
+		if path == result.Archive {
+			openCalls++
+		}
+		if path == result.Archive && openCalls == 1 {
 			source = &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}
 			return source, nil
 		}
@@ -768,12 +770,14 @@ func TestVerifyContextCancelsGzipValidationAfterFirstChunk(t *testing.T) {
 	openCalls := 0
 	var source *cancelAfterFirstReadCloser
 	service.ops.openRead = func(path string) (io.ReadCloser, error) {
-		openCalls++
 		file, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		if openCalls == 2 {
+		if path == result.Archive {
+			openCalls++
+		}
+		if path == result.Archive && openCalls == 2 {
 			source = &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}
 			return source, nil
 		}
@@ -792,6 +796,69 @@ func TestVerifyContextCancelsGzipValidationAfterFirstChunk(t *testing.T) {
 	}
 	if source.eof || !source.closed {
 		t.Fatalf("VerifyContext() gzip source eof/closed = %t/%t, want false/true", source.eof, source.closed)
+	}
+}
+
+func TestVerifyContextPreservesChecksumCancellationAfterFirstChunk(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, "dump")
+	ctx, cancel := context.WithCancel(context.Background())
+	service := New()
+	var source *cancelAfterFirstReadCloser
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		if path == result.Checksum {
+			source = &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}
+			return source, nil
+		}
+		return file, nil
+	}
+
+	_, err := service.VerifyContext(ctx, result.Archive)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyContext() error = %v, want context.Canceled", err)
+	}
+	if errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("VerifyContext() error = %v, cancellation must not be classified as checksum mismatch", err)
+	}
+	if source == nil || source.readCalls != 1 || source.bytesRead == 0 || source.eof || !source.closed {
+		t.Fatalf("VerifyContext() checksum source = %#v, want one partial read and close", source)
+	}
+}
+
+func TestVerifyContextPreservesChecksumDeadlineAfterFirstChunk(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, "dump")
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	service := New()
+	var source *deadlineAfterFirstReadCloser
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		if path == result.Checksum {
+			source = &deadlineAfterFirstReadCloser{source: file, done: ctx.Done(), maximum: 16}
+			return source, nil
+		}
+		return file, nil
+	}
+
+	_, err := service.VerifyContext(ctx, result.Archive)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("VerifyContext() error = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("VerifyContext() error = %v, deadline must not be classified as checksum mismatch", err)
+	}
+	if source == nil || source.readCalls != 1 || source.bytesRead == 0 || source.eof || !source.closed {
+		t.Fatalf("VerifyContext() checksum source = %#v, want one partial read and close", source)
 	}
 }
 
@@ -971,8 +1038,10 @@ func TestVerifyJoinsFileCloseErrorWhenGzipReaderCreationFails(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		openCalls++
-		if openCalls == 2 {
+		if path == result.Archive {
+			openCalls++
+		}
+		if path == result.Archive && openCalls == 2 {
 			return &failingCloseReadCloser{ReadCloser: file, closeErr: closeFailure}, nil
 		}
 		return file, nil
@@ -1381,6 +1450,37 @@ func (reader *cancelAfterFirstReadCloser) Read(buffer []byte) (int, error) {
 }
 
 func (reader *cancelAfterFirstReadCloser) Close() error {
+	reader.closed = true
+	return reader.source.Close()
+}
+
+type deadlineAfterFirstReadCloser struct {
+	source    io.ReadCloser
+	done      <-chan struct{}
+	maximum   int
+	readCalls int
+	bytesRead int
+	eof       bool
+	closed    bool
+}
+
+func (reader *deadlineAfterFirstReadCloser) Read(buffer []byte) (int, error) {
+	reader.readCalls++
+	if len(buffer) > reader.maximum {
+		buffer = buffer[:reader.maximum]
+	}
+	read, err := reader.source.Read(buffer)
+	reader.bytesRead += read
+	if errors.Is(err, io.EOF) {
+		reader.eof = true
+	}
+	if reader.readCalls == 1 {
+		<-reader.done
+	}
+	return read, err
+}
+
+func (reader *deadlineAfterFirstReadCloser) Close() error {
 	reader.closed = true
 	return reader.source.Close()
 }

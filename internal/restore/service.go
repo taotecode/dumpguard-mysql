@@ -284,7 +284,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 			privateSnapshotError(tempDirectory, errors.Join(err, closeErr)),
 		)
 	}
-	if err := copyPrivateArtifact(source, privateResult.Archive, 0, ops); err != nil {
+	if err := copyPrivateArtifact(ctx, source, privateResult.Archive, archiveIdentity.Size(), 0, ops); err != nil {
 		return result, service.failure(
 			"create private archive snapshot",
 			"",
@@ -299,7 +299,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 		{source: reverified.Result.Checksum, destination: privateResult.Checksum, limit: archive.MaxChecksumBytes},
 		{source: reverified.Result.Manifest, destination: privateResult.Manifest, limit: archive.MaxManifestBytes},
 	} {
-		reader, openErr := openPrivateArtifact(artifact.source, ops)
+		reader, expectedSize, openErr := openPrivateArtifact(artifact.source, artifact.limit, ops)
 		if openErr != nil {
 			return result, service.failure(
 				"create private archive snapshot",
@@ -307,7 +307,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 				privateSnapshotError(tempDirectory, openErr),
 			)
 		}
-		if err := copyPrivateArtifact(reader, artifact.destination, artifact.limit, ops); err != nil {
+		if err := copyPrivateArtifact(ctx, reader, artifact.destination, expectedSize, artifact.limit, ops); err != nil {
 			return result, service.failure(
 				"create private archive snapshot",
 				"",
@@ -574,35 +574,63 @@ func createPrivateArchiveHierarchy(root, directory string, ops fileOps) error {
 	return nil
 }
 
-func openPrivateArtifact(path string, ops fileOps) (io.ReadCloser, error) {
+func openPrivateArtifact(path string, limit int64, ops fileOps) (io.ReadCloser, int64, error) {
 	identity, err := ops.lstat(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if identity.Mode()&os.ModeSymlink != 0 || !identity.Mode().IsRegular() {
-		return nil, fmt.Errorf("snapshot source artifact is not a regular file: %q", path)
+		return nil, 0, fmt.Errorf("snapshot source artifact is not a regular file: %q", path)
 	}
 	reader, err := ops.openFile(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	statter, ok := reader.(interface {
 		Stat() (os.FileInfo, error)
 	})
 	if !ok {
-		return nil, errors.Join(errors.New("snapshot source does not support file identity checks"), reader.Close())
+		return nil, 0, errors.Join(errors.New("snapshot source does not support file identity checks"), reader.Close())
 	}
 	openedIdentity, statErr := statter.Stat()
 	if statErr != nil {
-		return nil, errors.Join(statErr, reader.Close())
+		return nil, 0, errors.Join(statErr, reader.Close())
 	}
 	if openedIdentity.Mode()&os.ModeSymlink != 0 || !openedIdentity.Mode().IsRegular() || !os.SameFile(identity, openedIdentity) {
-		return nil, errors.Join(errors.New("snapshot source artifact identity changed before opening"), reader.Close())
+		return nil, 0, errors.Join(errors.New("snapshot source artifact identity changed before opening"), reader.Close())
 	}
-	return reader, nil
+	if limit > 0 && openedIdentity.Size() > limit {
+		return nil, 0, errors.Join(snapshotLimitError(path, limit), reader.Close())
+	}
+	return reader, identity.Size(), nil
 }
 
-func copyPrivateArtifact(source io.ReadCloser, destination string, limit int64, ops fileOps) error {
+func copyPrivateArtifact(
+	ctx context.Context,
+	source io.ReadCloser,
+	destination string,
+	expectedSize int64,
+	limit int64,
+	ops fileOps,
+) error {
+	if expectedSize < 0 {
+		return errors.Join(
+			fmt.Errorf("snapshot artifact %q has invalid expected size %d", filepath.Base(destination), expectedSize),
+			source.Close(),
+		)
+	}
+	if limit < 0 {
+		return errors.Join(
+			fmt.Errorf("snapshot artifact %q has invalid snapshot limit %d", filepath.Base(destination), limit),
+			source.Close(),
+		)
+	}
+	if ctx == nil {
+		return errors.Join(errors.New("snapshot copy context is nil"), source.Close())
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, source.Close())
+	}
 	file, createErr := ops.createFile(destination)
 	if createErr != nil {
 		return errors.Join(createErr, source.Close())
@@ -610,20 +638,60 @@ func copyPrivateArtifact(source io.ReadCloser, destination string, limit int64, 
 	chmodErr := ops.chmod(destination, 0o600)
 	var copyErr error
 	if chmodErr == nil {
-		reader := io.Reader(source)
-		if limit > 0 {
-			reader = io.LimitReader(source, limit+1)
-		}
+		reader := io.LimitReader(
+			&contextReader{ctx: ctx, reader: source},
+			snapshotCopyLimit(expectedSize, limit),
+		)
 		var copied int64
 		copied, copyErr = io.Copy(file, reader)
 		if copyErr == nil && limit > 0 && copied > limit {
-			copyErr = fmt.Errorf("snapshot artifact %q exceeds snapshot limit of %d bytes", filepath.Base(destination), limit)
+			copyErr = snapshotLimitError(destination, limit)
+		}
+		if copyErr == nil && copied != expectedSize {
+			copyErr = fmt.Errorf(
+				"snapshot artifact %q size changed during private snapshot: copied %d bytes, expected %d",
+				filepath.Base(destination),
+				copied,
+				expectedSize,
+			)
 		}
 	}
 	syncErr := file.Sync()
 	fileCloseErr := file.Close()
 	sourceCloseErr := source.Close()
 	return errors.Join(chmodErr, copyErr, syncErr, fileCloseErr, sourceCloseErr)
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (reader *contextReader) Read(buffer []byte) (int, error) {
+	if err := reader.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return reader.reader.Read(buffer)
+}
+
+func snapshotCopyLimit(expectedSize, safetyLimit int64) int64 {
+	readLimit := onePast(expectedSize)
+	if safetyLimit > 0 {
+		readLimit = min(readLimit, onePast(safetyLimit))
+	}
+	return readLimit
+}
+
+func onePast(value int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if value == maxInt64 {
+		return value
+	}
+	return value + 1
+}
+
+func snapshotLimitError(path string, limit int64) error {
+	return fmt.Errorf("snapshot artifact %q exceeds snapshot limit of %d bytes", filepath.Base(path), limit)
 }
 
 func privateSnapshotError(directory string, err error) error {

@@ -340,6 +340,60 @@ func TestRestoreRejectsArchiveABABetweenReverifyAndOpen(t *testing.T) {
 	}
 }
 
+func TestRestoreRejectsSameInodeArchiveGrowthAtPinnedSize(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	originalIdentity, err := os.Lstat(archived.Archive)
+	if err != nil {
+		t.Fatalf("os.Lstat(archive) error = %v", err)
+	}
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	var source *observedStatReadCloser
+	service.ops.openRead = func(path string) (statReadCloser, error) {
+		file, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, openErr
+		}
+		appender, openErr := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if openErr != nil {
+			return nil, errors.Join(openErr, file.Close())
+		}
+		_, writeErr := appender.Write(bytes.Repeat([]byte{'x'}, 128))
+		closeErr := appender.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		source = &observedStatReadCloser{file: file}
+		return source, nil
+	}
+
+	_, err = service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if err == nil || !strings.Contains(err.Error(), "size changed") {
+		t.Fatalf("Restore() error = %v, want private snapshot size change", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "create private archive snapshot" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want private-snapshot stage without SQL path", failure)
+	}
+	if source == nil {
+		t.Fatal("Restore() did not open archive snapshot source")
+	}
+	if got, want := source.bytesRead, originalIdentity.Size()+1; got != want {
+		t.Fatalf("Restore() archive bytes read = %d, want pinned size plus one (%d)", got, want)
+	}
+	if source.eof {
+		t.Fatal("Restore() exhausted the archive after same-inode growth")
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
 func TestRestoreRejectsCompleteDifferentTripletAfterInitialVerification(t *testing.T) {
 	archives, trusted := seedRestoreArchiveWithMetadata(t, restoreTestSQL, "8.0.42")
 	_, malicious := seedRestoreArchiveWithMetadata(t, "DROP DATABASE app;\n", "8.0.42")
@@ -953,6 +1007,104 @@ func TestRestoreChecksArchiveBeforeCanceledContextAndPreservesCancellation(t *te
 	})
 }
 
+func TestCopyPrivateArtifactRejectsGrowthAtPinnedSizeWithoutExhaustingSource(t *testing.T) {
+	const expectedSize = int64(8)
+	source := newObservedReadCloser(bytes.Repeat([]byte{'x'}, 128))
+	destination := filepath.Join(t.TempDir(), "archive.sql.gz")
+
+	err := copyPrivateArtifact(context.Background(), source, destination, expectedSize, 0, defaultFileOps())
+	if err == nil || !strings.Contains(err.Error(), "size changed") {
+		t.Fatalf("copyPrivateArtifact() error = %v, want size changed", err)
+	}
+	if got, want := source.bytesRead, expectedSize+1; got != want {
+		t.Fatalf("copyPrivateArtifact() bytes read = %d, want %d", got, want)
+	}
+	if source.eof {
+		t.Fatal("copyPrivateArtifact() exhausted a source that grew after its size was pinned")
+	}
+	if !source.closed {
+		t.Fatal("copyPrivateArtifact() did not close source")
+	}
+	contents, readErr := os.ReadFile(destination)
+	if readErr != nil {
+		t.Fatalf("os.ReadFile(destination) error = %v", readErr)
+	}
+	if got, want := int64(len(contents)), expectedSize+1; got != want {
+		t.Fatalf("private artifact size = %d, want bounded size %d", got, want)
+	}
+}
+
+func TestCopyPrivateArtifactStopsAtSidecarSafetyLimit(t *testing.T) {
+	const (
+		expectedSize = int64(32)
+		safetyLimit  = int64(8)
+	)
+	source := newObservedReadCloser(bytes.Repeat([]byte{'x'}, 128))
+	destination := filepath.Join(t.TempDir(), "archive.sha256")
+
+	err := copyPrivateArtifact(context.Background(), source, destination, expectedSize, safetyLimit, defaultFileOps())
+	if err == nil || !strings.Contains(err.Error(), "exceeds snapshot limit") {
+		t.Fatalf("copyPrivateArtifact() error = %v, want snapshot limit error", err)
+	}
+	if got, want := source.bytesRead, safetyLimit+1; got != want {
+		t.Fatalf("copyPrivateArtifact() bytes read = %d, want %d", got, want)
+	}
+	if source.eof {
+		t.Fatal("copyPrivateArtifact() exhausted a source larger than the sidecar safety limit")
+	}
+}
+
+func TestCopyPrivateArtifactRejectsTruncationAtPinnedSize(t *testing.T) {
+	const expectedSize = int64(16)
+	source := newObservedReadCloser([]byte("short"))
+	destination := filepath.Join(t.TempDir(), "archive.sql.gz")
+
+	err := copyPrivateArtifact(context.Background(), source, destination, expectedSize, 0, defaultFileOps())
+	if err == nil || !strings.Contains(err.Error(), "size changed") {
+		t.Fatalf("copyPrivateArtifact() error = %v, want size changed", err)
+	}
+	if got, want := source.bytesRead, int64(len("short")); got != want {
+		t.Fatalf("copyPrivateArtifact() bytes read = %d, want %d", got, want)
+	}
+	if !source.eof {
+		t.Fatal("copyPrivateArtifact() did not observe the truncated source EOF")
+	}
+}
+
+func TestCopyPrivateArtifactReturnsCanceledContextWithoutReadingSource(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	source := newObservedReadCloser([]byte("must not be read"))
+	destination := filepath.Join(t.TempDir(), "archive.sql.gz")
+
+	err := copyPrivateArtifact(ctx, source, destination, int64(source.reader.Len()), 0, defaultFileOps())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("copyPrivateArtifact() error = %v, want context.Canceled", err)
+	}
+	if source.readCalls != 0 || source.bytesRead != 0 {
+		t.Fatalf("copyPrivateArtifact() source reads = %d/%d bytes, want none", source.readCalls, source.bytesRead)
+	}
+	if !source.closed {
+		t.Fatal("copyPrivateArtifact() did not close source after cancellation")
+	}
+}
+
+func TestCopyPrivateArtifactRejectsNegativeExpectedSize(t *testing.T) {
+	source := newObservedReadCloser([]byte("must not be read"))
+	destination := filepath.Join(t.TempDir(), "archive.sql.gz")
+
+	err := copyPrivateArtifact(context.Background(), source, destination, -1, 0, defaultFileOps())
+	if err == nil || !strings.Contains(err.Error(), "expected size") {
+		t.Fatalf("copyPrivateArtifact() error = %v, want invalid expected size", err)
+	}
+	if source.readCalls != 0 || !source.closed {
+		t.Fatalf("copyPrivateArtifact() source reads/closed = %d/%t, want 0/true", source.readCalls, source.closed)
+	}
+	if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("negative expected size created destination or stat failed: %v", statErr)
+	}
+}
+
 func TestFailureRedactsSensitiveValuesAndSupportsErrorsIsAs(t *testing.T) {
 	credential := "/secure/never-print-me.cnf"
 	cause := errors.New("runner failed with " + credential)
@@ -985,6 +1137,56 @@ type closeErrorReader struct {
 
 func (reader *closeErrorReader) Close() error {
 	return errors.Join(reader.ReadCloser.Close(), reader.err)
+}
+
+type observedReadCloser struct {
+	reader    *bytes.Reader
+	readCalls int
+	bytesRead int64
+	eof       bool
+	closed    bool
+}
+
+func newObservedReadCloser(contents []byte) *observedReadCloser {
+	return &observedReadCloser{reader: bytes.NewReader(contents)}
+}
+
+func (reader *observedReadCloser) Read(buffer []byte) (int, error) {
+	reader.readCalls++
+	read, err := reader.reader.Read(buffer)
+	reader.bytesRead += int64(read)
+	if errors.Is(err, io.EOF) {
+		reader.eof = true
+	}
+	return read, err
+}
+
+func (reader *observedReadCloser) Close() error {
+	reader.closed = true
+	return nil
+}
+
+type observedStatReadCloser struct {
+	file      *os.File
+	bytesRead int64
+	eof       bool
+}
+
+func (reader *observedStatReadCloser) Read(buffer []byte) (int, error) {
+	read, err := reader.file.Read(buffer)
+	reader.bytesRead += int64(read)
+	if errors.Is(err, io.EOF) {
+		reader.eof = true
+	}
+	return read, err
+}
+
+func (reader *observedStatReadCloser) Stat() (os.FileInfo, error) {
+	return reader.file.Stat()
+}
+
+func (reader *observedStatReadCloser) Close() error {
+	return reader.file.Close()
 }
 
 func seedRestoreArchive(t *testing.T, sql string) (*archive.Service, archive.Result) {

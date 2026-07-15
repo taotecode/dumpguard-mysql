@@ -84,7 +84,7 @@ func TestFinalizeCreatesPrivateArchiveChecksumAndManifest(t *testing.T) {
 		t.Fatalf("Finalize() error = %v", err)
 	}
 
-	wantArchive := Path(root, "app", at)
+	wantArchive := Path(canonicalRootForTest(t, root), "app", at)
 	want := Result{
 		Archive:  wantArchive,
 		Checksum: wantArchive + ".sha256",
@@ -288,6 +288,224 @@ func TestFinalizeAllowsOnlyOneConcurrentWriterForSameTimestamp(t *testing.T) {
 	}
 }
 
+func TestFinalizeLinkDoesNotReplaceExternalFileCreatedBeforePublish(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	service := New()
+	expected := resultFor(root, "app", at)
+	originalLink := service.ops.link
+	createdExternal := false
+	service.ops.link = func(part, final string) error {
+		if final == expected.Archive && !createdExternal {
+			createdExternal = true
+			if err := os.WriteFile(final, []byte("external archive"), 0o600); err != nil {
+				return fmt.Errorf("create external archive: %w", err)
+			}
+		}
+		return originalLink(part, final)
+	}
+
+	_, err := service.Finalize(root, "app", strings.NewReader("our dump"), Manifest{}, at)
+	if err == nil {
+		t.Fatal("Finalize() error = nil, want no-replace conflict")
+	}
+	if !createdExternal {
+		t.Fatal("test did not create the external archive before publish")
+	}
+	if got := string(readFile(t, expected.Archive)); got != "external archive" {
+		t.Fatalf("surviving archive = %q, want external archive", got)
+	}
+	assertNotExist(t, expected.Checksum)
+	assertNotExist(t, expected.Manifest)
+}
+
+func TestFinalizeRollbackDoesNotDeleteExternallyReplacedPublishedFile(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	service := New()
+	expected := resultFor(root, "app", at)
+	syncFailure := errors.New("injected directory sync failure")
+	originalSyncDir := service.ops.syncDir
+	replaced := false
+	rollbackSyncs := 0
+	service.ops.syncDir = func(directory string) error {
+		if !replaced {
+			if _, err := os.Lstat(expected.Manifest); err == nil {
+				replacement := expected.Archive + ".external"
+				if err := os.WriteFile(replacement, []byte("external replacement"), 0o600); err != nil {
+					return err
+				}
+				if err := os.Rename(replacement, expected.Archive); err != nil {
+					return err
+				}
+				replaced = true
+				return syncFailure
+			}
+		} else if directory == filepath.Dir(expected.Archive) {
+			rollbackSyncs++
+		}
+		return originalSyncDir(directory)
+	}
+
+	_, err := service.Finalize(root, "app", strings.NewReader("our dump"), Manifest{}, at)
+	if !errors.Is(err, syncFailure) {
+		t.Fatalf("Finalize() error = %v, want injected sync failure", err)
+	}
+	if !replaced {
+		t.Fatal("test did not replace the published archive")
+	}
+	if got := string(readFile(t, expected.Archive)); got != "external replacement" {
+		t.Fatalf("surviving archive = %q, want external replacement", got)
+	}
+	if rollbackSyncs == 0 {
+		t.Fatal("Finalize() rollback did not sync the changed archive directory")
+	}
+}
+
+func TestFinalizeSyncsParentForEveryNewArchiveDirectory(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	service := New()
+	canonicalRoot := canonicalRootForTest(t, root)
+	synced := make(map[string]int)
+	service.ops.syncDir = func(path string) error {
+		synced[path]++
+		return nil
+	}
+
+	if _, err := service.Finalize(root, "app", strings.NewReader("dump"), Manifest{}, at); err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	for _, parent := range []string{
+		canonicalRoot,
+		filepath.Join(canonicalRoot, "app"),
+		filepath.Join(canonicalRoot, "app", "2026"),
+		filepath.Join(canonicalRoot, "app", "2026", "07"),
+	} {
+		if synced[parent] == 0 {
+			t.Errorf("Finalize() did not sync new-directory parent %q", parent)
+		}
+	}
+}
+
+func TestFinalizeReportsPartWriteCloseAndRemoveFailures(t *testing.T) {
+	root := t.TempDir()
+	service := New()
+	writeFailure := errors.New("injected part write failure")
+	closeFailure := errors.New("injected part close failure")
+	removeFailure := errors.New("injected part remove failure")
+	originalCreateTemp := service.ops.createTemp
+	originalRemove := service.ops.remove
+	createCalls := 0
+	faultPath := ""
+	service.ops.createTemp = func(directory, pattern string) (archiveFile, error) {
+		file, err := originalCreateTemp(directory, pattern)
+		if err != nil {
+			return nil, err
+		}
+		createCalls++
+		if createCalls == 2 {
+			faultPath = file.Name()
+			return &failingWriteArchiveFile{archiveFile: file, writeErr: writeFailure, closeErr: closeFailure}, nil
+		}
+		return file, nil
+	}
+	service.ops.remove = func(path string) error {
+		err := originalRemove(path)
+		if path == faultPath {
+			return errors.Join(err, removeFailure)
+		}
+		return err
+	}
+
+	_, err := service.Finalize(root, "app", strings.NewReader("dump"), Manifest{}, time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC))
+	for name, want := range map[string]error{
+		"write":  writeFailure,
+		"close":  closeFailure,
+		"remove": removeFailure,
+	} {
+		if !errors.Is(err, want) {
+			t.Errorf("Finalize() error = %v, want joined %s failure", err, name)
+		}
+	}
+}
+
+func TestFinalizeCanonicalizesSymlinkRootForFinalizeListAndPrune(t *testing.T) {
+	parent := t.TempDir()
+	realRoot := filepath.Join(parent, "real-root")
+	if err := os.Mkdir(realRoot, 0o700); err != nil {
+		t.Fatalf("os.Mkdir(real root) error = %v", err)
+	}
+	linkRoot := filepath.Join(parent, "root-link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("os.Symlink() unavailable: %v", err)
+	}
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	service := New()
+
+	result, err := service.Finalize(linkRoot, "app", strings.NewReader("dump"), Manifest{}, at)
+	if err != nil {
+		t.Fatalf("Finalize(symlink root) error = %v", err)
+	}
+	want := resultFor(realRoot, "app", at)
+	if result != want {
+		t.Fatalf("Finalize(symlink root) result = %#v, want canonical %#v", result, want)
+	}
+	items, err := service.List(linkRoot, "app")
+	if err != nil {
+		t.Fatalf("List(symlink root) error = %v", err)
+	}
+	if len(items) != 1 || items[0].Result != want {
+		t.Fatalf("List(symlink root) = %#v, want canonical result %#v", items, want)
+	}
+	removed, err := service.Prune(linkRoot, at.Add(time.Second))
+	if err != nil {
+		t.Fatalf("Prune(symlink root) error = %v", err)
+	}
+	if !reflect.DeepEqual(removed, []Result{want}) {
+		t.Fatalf("Prune(symlink root) = %#v, want %#v", removed, []Result{want})
+	}
+}
+
+func TestFinalizeRejectsDatabaseSymlinkWithoutTouchingExternalDirectory(t *testing.T) {
+	root := t.TempDir()
+	external := t.TempDir()
+	if err := os.Chmod(external, 0o755); err != nil {
+		t.Fatalf("os.Chmod(external) error = %v", err)
+	}
+	if err := os.Symlink(external, filepath.Join(root, "app")); err != nil {
+		t.Skipf("os.Symlink() unavailable: %v", err)
+	}
+
+	_, err := New().Finalize(root, "app", strings.NewReader("dump"), Manifest{}, time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC))
+	if err == nil {
+		t.Fatal("Finalize() error = nil, want database-symlink rejection")
+	}
+	entries, readErr := os.ReadDir(external)
+	if readErr != nil {
+		t.Fatalf("os.ReadDir(external) error = %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("Finalize() wrote %d entries through database symlink, want none", len(entries))
+	}
+	assertMode(t, external, 0o755)
+}
+
+func TestListRejectsDatabaseSymlinkWithoutReadingExternalArchive(t *testing.T) {
+	root := t.TempDir()
+	externalParent := t.TempDir()
+	external := finalizeFixture(t, externalParent, "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "external dump")
+	if err := os.Symlink(filepath.Join(canonicalRootForTest(t, externalParent), "app"), filepath.Join(root, "app")); err != nil {
+		t.Skipf("os.Symlink() unavailable: %v", err)
+	}
+
+	items, err := New().List(root, "app")
+	if err == nil {
+		t.Fatalf("List() = %#v, nil; want database-symlink rejection", items)
+	}
+	assertExists(t, external.Archive)
+}
+
 func TestVerifyReturnsMetadataForValidArchive(t *testing.T) {
 	root := t.TempDir()
 	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
@@ -425,6 +643,40 @@ func TestVerifyRejectsMalformedOrMultilineChecksum(t *testing.T) {
 	}
 }
 
+func TestVerifyRejectsChecksumLargerThanFourKiB(t *testing.T) {
+	result := finalizeFixture(t, t.TempDir(), "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+	if err := os.WriteFile(result.Checksum, bytes.Repeat([]byte("x"), 4*1024+1), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(oversized checksum) error = %v", err)
+	}
+
+	_, err := New().Verify(result.Archive)
+	if !errors.Is(err, ErrChecksumMismatch) || !strings.Contains(err.Error(), "exceeds 4096 bytes") {
+		t.Fatalf("Verify() error = %v, want bounded-checksum ErrChecksumMismatch", err)
+	}
+}
+
+func TestVerifyAndListBoundOversizedManifest(t *testing.T) {
+	root := t.TempDir()
+	result := finalizeFixture(t, root, "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+	oversized := append([]byte(`{"format_version":1,"database":"`), bytes.Repeat([]byte("x"), 1<<20)...)
+	oversized = append(oversized, []byte(`"}`)...)
+	if err := os.WriteFile(result.Manifest, oversized, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(oversized manifest) error = %v", err)
+	}
+
+	_, err := New().Verify(result.Archive)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 1048576 bytes") {
+		t.Fatalf("Verify() error = %v, want bounded-manifest error", err)
+	}
+	items, err := New().List(root, "app")
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(items) != 1 || items[0].ChecksumValid {
+		t.Fatalf("List() = %#v, want one bounded damaged item", items)
+	}
+}
+
 func TestVerifyChecksGzipIntegrityAfterChecksum(t *testing.T) {
 	result := finalizeFixture(t, t.TempDir(), "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
 	if err := os.WriteFile(result.Archive, []byte("not a gzip stream"), 0o600); err != nil {
@@ -551,6 +803,34 @@ func TestListSupportsSafeDatabaseNameContainingPart(t *testing.T) {
 	}
 }
 
+func TestListSkipsMarkerRemovedBetweenWalkAndVerify(t *testing.T) {
+	root := t.TempDir()
+	result := finalizeFixture(t, root, "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+	service := New()
+	originalLstat := service.ops.lstat
+	manifestStats := 0
+	service.ops.lstat = func(path string) (os.FileInfo, error) {
+		info, err := originalLstat(path)
+		if path == result.Manifest && err == nil {
+			manifestStats++
+			if manifestStats == 1 {
+				if removeErr := os.Remove(path); removeErr != nil {
+					return nil, removeErr
+				}
+			}
+		}
+		return info, err
+	}
+
+	items, err := service.List(root, "app")
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("List() = %#v, want marker-disappeared archive skipped", items)
+	}
+}
+
 func TestPruneRemovesOnlyCompleteArchivesStrictlyBeforeBoundary(t *testing.T) {
 	root := t.TempDir()
 	service := New()
@@ -607,6 +887,28 @@ func TestPruneRemovesOnlyCompleteArchivesStrictlyBeforeBoundary(t *testing.T) {
 	}
 }
 
+func TestPruneSyncsDirectoryAfterRemovingArtifacts(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC)
+	result := finalizeFixture(t, root, "app", at, "dump")
+	service := New()
+	originalSyncDir := service.ops.syncDir
+	synced := 0
+	service.ops.syncDir = func(path string) error {
+		if path == filepath.Dir(result.Archive) {
+			synced++
+		}
+		return originalSyncDir(path)
+	}
+
+	if _, err := service.Prune(root, at.Add(time.Second)); err != nil {
+		t.Fatalf("Prune() error = %v", err)
+	}
+	if synced == 0 {
+		t.Fatal("Prune() did not sync the directory after removing artifacts")
+	}
+}
+
 type failAfterReader struct {
 	data []byte
 	err  error
@@ -618,6 +920,20 @@ type barrierReader struct {
 	start <-chan struct{}
 	data  io.Reader
 	once  sync.Once
+}
+
+type failingWriteArchiveFile struct {
+	archiveFile
+	writeErr error
+	closeErr error
+}
+
+func (file *failingWriteArchiveFile) Write([]byte) (int, error) {
+	return 0, file.writeErr
+}
+
+func (file *failingWriteArchiveFile) Close() error {
+	return errors.Join(file.archiveFile.Close(), file.closeErr)
 }
 
 func (r *barrierReader) Read(p []byte) (int, error) {
@@ -646,12 +962,24 @@ func finalizeFixture(t *testing.T, root, database string, at time.Time, dump str
 }
 
 func resultFor(root, database string, at time.Time) Result {
+	if canonical, err := filepath.EvalSymlinks(root); err == nil {
+		root = canonical
+	}
 	archivePath := Path(root, database, at)
 	return Result{
 		Archive:  archivePath,
 		Checksum: archivePath + ".sha256",
 		Manifest: strings.TrimSuffix(archivePath, ".sql.gz") + ".manifest.json",
 	}
+}
+
+func canonicalRootForTest(t *testing.T, root string) string {
+	t.Helper()
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(%q) error = %v", root, err)
+	}
+	return canonical
 }
 
 func readGzipFile(t *testing.T, path string) []byte {

@@ -2,6 +2,7 @@
 package archive
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,10 +19,12 @@ import (
 )
 
 const (
-	archiveSuffix   = ".sql.gz"
-	checksumSuffix  = ".sha256"
-	manifestSuffix  = ".manifest.json"
-	timestampLayout = "20060102T150405Z"
+	archiveSuffix    = ".sql.gz"
+	checksumSuffix   = ".sha256"
+	manifestSuffix   = ".manifest.json"
+	timestampLayout  = "20060102T150405Z"
+	maxChecksumBytes = 4 * 1024
+	maxManifestBytes = 1 << 20
 )
 
 var (
@@ -29,7 +32,8 @@ var (
 	// filename, or archive bytes that do not match the recorded digest.
 	ErrChecksumMismatch = errors.New("archive checksum mismatch")
 	// ErrIncomplete reports an archive missing one or more committed artifacts.
-	ErrIncomplete = errors.New("archive is incomplete")
+	ErrIncomplete  = errors.New("archive is incomplete")
+	errRootMissing = errors.New("archive root does not exist")
 )
 
 // Manifest records the metadata required to validate and restore an archive.
@@ -58,12 +62,71 @@ type Item struct {
 	ChecksumValid bool     `json:"checksum_valid"`
 }
 
+type archiveFile interface {
+	io.Reader
+	io.Writer
+	Name() string
+	Stat() (os.FileInfo, error)
+	Sync() error
+	Close() error
+}
+
+type fileOps struct {
+	link       func(string, string) error
+	remove     func(string) error
+	lstat      func(string) (os.FileInfo, error)
+	createTemp func(string, string) (archiveFile, error)
+	syncDir    func(string) error
+}
+
+type ownedFile struct {
+	path     string
+	identity os.FileInfo
+}
+
 // Service implements archive lifecycle operations.
-type Service struct{}
+type Service struct {
+	ops fileOps
+}
 
 // New returns an archive service.
 func New() *Service {
-	return &Service{}
+	return &Service{ops: defaultFileOps()}
+}
+
+func defaultFileOps() fileOps {
+	return fileOps{
+		link:   os.Link,
+		remove: os.Remove,
+		lstat:  os.Lstat,
+		createTemp: func(directory, pattern string) (archiveFile, error) {
+			return os.CreateTemp(directory, pattern)
+		},
+		syncDir: syncDirectory,
+	}
+}
+
+func (s *Service) effectiveOps() fileOps {
+	defaults := defaultFileOps()
+	if s == nil {
+		return defaults
+	}
+	if s.ops.link == nil {
+		s.ops.link = defaults.link
+	}
+	if s.ops.remove == nil {
+		s.ops.remove = defaults.remove
+	}
+	if s.ops.lstat == nil {
+		s.ops.lstat = defaults.lstat
+	}
+	if s.ops.createTemp == nil {
+		s.ops.createTemp = defaults.createTemp
+	}
+	if s.ops.syncDir == nil {
+		s.ops.syncDir = defaults.syncDir
+	}
+	return s.ops
 }
 
 // Path returns the UTC archive path for database at, or an empty string when
@@ -83,8 +146,8 @@ func Path(root, database string, at time.Time) string {
 	)
 }
 
-// Finalize streams dump into a private gzip archive and publishes its checksum
-// and manifest. The manifest is renamed last and is the commit marker.
+// Finalize streams dump into a private gzip archive and atomically publishes
+// its checksum and manifest. The manifest is linked last as the commit marker.
 func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manifest, at time.Time) (_ Result, retErr error) {
 	if !validDatabaseName(database) {
 		return Result{}, fmt.Errorf("unsafe database name %q", database)
@@ -93,49 +156,41 @@ func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manif
 		return Result{}, errors.New("dump reader is nil")
 	}
 
-	at = at.UTC()
-	result := resultFromArchive(Path(root, database, at))
-	directory := filepath.Dir(result.Archive)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return Result{}, fmt.Errorf("create archive directory: %w", err)
-	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return Result{}, fmt.Errorf("set archive directory permissions: %w", err)
-	}
-	if err := ensureAbsent(result); err != nil {
+	canonicalRoot, err := s.canonicalRoot(root, true)
+	if err != nil {
 		return Result{}, err
 	}
+	at = at.UTC()
+	directory, err := s.ensureArchiveDirectory(canonicalRoot, database, at)
+	if err != nil {
+		return Result{}, err
+	}
+	result := resultFromArchive(Path(canonicalRoot, database, at))
 
-	temporary := make([]string, 0, 3)
-	published := make([]string, 0, 3)
+	temporary := make([]ownedFile, 0, 3)
+	published := make([]ownedFile, 0, 3)
 	succeeded := false
 	defer func() {
 		var cleanupErr error
-		for _, path := range temporary {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove temporary file %q: %w", path, err))
-			}
-		}
 		if !succeeded {
 			for index := len(published) - 1; index >= 0; index-- {
-				path := published[index]
-				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove partial artifact %q: %w", path, err))
-				}
+				_, err := s.removeOwned(published[index])
+				cleanupErr = errors.Join(cleanupErr, err)
 			}
+		}
+		for index := len(temporary) - 1; index >= 0; index-- {
+			_, err := s.removeOwned(temporary[index])
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
 
-	archivePart, err := os.CreateTemp(directory, "."+filepath.Base(result.Archive)+".*.part")
+	archivePart, archivePartOwned, err := s.createPart(directory, "."+filepath.Base(result.Archive)+".*.part")
+	if archivePartOwned.path != "" {
+		temporary = append(temporary, archivePartOwned)
+	}
 	if err != nil {
 		return Result{}, fmt.Errorf("create archive part: %w", err)
-	}
-	archivePartPath := archivePart.Name()
-	temporary = append(temporary, archivePartPath)
-	if err := os.Chmod(archivePartPath, 0o600); err != nil {
-		_ = archivePart.Close()
-		return Result{}, fmt.Errorf("set archive part permissions: %w", err)
 	}
 
 	zipWriter := gzip.NewWriter(archivePart)
@@ -147,16 +202,18 @@ func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manif
 		return Result{}, fmt.Errorf("write archive part: %w", err)
 	}
 
-	digest, err := digestFile(archivePartPath)
+	digest, err := digestFile(archivePartOwned.path)
 	if err != nil {
 		return Result{}, fmt.Errorf("hash archive part: %w", err)
 	}
 	checksumContents := []byte(fmt.Sprintf("%x  %s\n", digest, filepath.Base(result.Archive)))
-	checksumPartPath, err := writeSyncedPart(directory, filepath.Base(result.Checksum), checksumContents)
+	checksumPart, err := s.writeSyncedPart(directory, filepath.Base(result.Checksum), checksumContents)
+	if checksumPart.path != "" {
+		temporary = append(temporary, checksumPart)
+	}
 	if err != nil {
 		return Result{}, fmt.Errorf("write checksum part: %w", err)
 	}
-	temporary = append(temporary, checksumPartPath)
 
 	manifest.FormatVersion = 1
 	manifest.Database = database
@@ -166,38 +223,38 @@ func (s *Service) Finalize(root, database string, dump io.Reader, manifest Manif
 		return Result{}, fmt.Errorf("encode manifest: %w", err)
 	}
 	manifestContents = append(manifestContents, '\n')
-	manifestPartPath, err := writeSyncedPart(directory, filepath.Base(result.Manifest), manifestContents)
+	manifestPart, err := s.writeSyncedPart(directory, filepath.Base(result.Manifest), manifestContents)
+	if manifestPart.path != "" {
+		temporary = append(temporary, manifestPart)
+	}
 	if err != nil {
 		return Result{}, fmt.Errorf("write manifest part: %w", err)
 	}
-	temporary = append(temporary, manifestPartPath)
-	claimPath := result.Manifest + ".finalize.part"
-	if err := createFinalizeClaim(claimPath); err != nil {
-		return Result{}, err
-	}
-	temporary = append(temporary, claimPath)
 
-	if err := ensureAbsent(result); err != nil {
-		return Result{}, err
-	}
 	for _, pair := range []struct {
-		part  string
+		part  ownedFile
 		final string
 	}{
-		{part: archivePartPath, final: result.Archive},
-		{part: checksumPartPath, final: result.Checksum},
-		{part: manifestPartPath, final: result.Manifest},
+		{part: archivePartOwned, final: result.Archive},
+		{part: checksumPart, final: result.Checksum},
+		{part: manifestPart, final: result.Manifest},
 	} {
-		if err := ensurePathAbsent(pair.final); err != nil {
+		owned, err := s.publishNoReplace(pair.part, pair.final)
+		if owned.path != "" {
+			published = append(published, owned)
+		}
+		if err != nil {
 			return Result{}, err
 		}
-		if err := os.Rename(pair.part, pair.final); err != nil {
-			return Result{}, fmt.Errorf("publish %q: %w", pair.final, err)
-		}
-		published = append(published, pair.final)
 	}
-	if err := syncDirectory(directory); err != nil {
-		return Result{}, fmt.Errorf("sync archive directory: %w", err)
+	for _, artifact := range published {
+		owned, err := s.stillOwned(artifact)
+		if err != nil {
+			return Result{}, err
+		}
+		if !owned {
+			return Result{}, fmt.Errorf("published artifact ownership changed: %q", artifact.path)
+		}
 	}
 
 	succeeded = true
@@ -211,7 +268,7 @@ func (s *Service) Verify(archivePath string) (Item, error) {
 	if !strings.HasSuffix(archivePath, archiveSuffix) {
 		return item, fmt.Errorf("%w: invalid archive filename", ErrIncomplete)
 	}
-	complete, err := completeRegularArtifacts(result)
+	complete, err := s.completeRegularArtifacts(result)
 	if err != nil {
 		return item, err
 	}
@@ -254,16 +311,27 @@ func (s *Service) List(root, database string) ([]Item, error) {
 		return nil, fmt.Errorf("unsafe database name %q", database)
 	}
 	items := make([]Item, 0)
-	databaseRoot := filepath.Join(root, database)
-	info, err := os.Lstat(databaseRoot)
+	canonicalRoot, err := s.canonicalRoot(root, false)
+	if errors.Is(err, errRootMissing) {
+		return items, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	databaseRoot := filepath.Join(canonicalRoot, database)
+	ops := s.effectiveOps()
+	info, err := ops.lstat(databaseRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return items, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("inspect database archive root: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return items, nil
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("unsafe symlink in archive hierarchy: %q", databaseRoot)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("database archive path is not a directory: %q", databaseRoot)
 	}
 
 	err = filepath.WalkDir(databaseRoot, func(path string, entry os.DirEntry, walkErr error) error {
@@ -271,17 +339,14 @@ func (s *Service) List(root, database string) ([]Item, error) {
 			return walkErr
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
+			return fmt.Errorf("unsafe symlink in archive hierarchy: %q", path)
 		}
 		if entry.IsDir() || !entry.Type().IsRegular() || !isManifestMarker(entry.Name()) {
 			return nil
 		}
 
 		result := resultFromManifest(path)
-		complete, err := completeRegularArtifacts(result)
+		artifacts, complete, err := s.regularArtifactIdentities(result)
 		if err != nil {
 			return err
 		}
@@ -289,6 +354,9 @@ func (s *Service) List(root, database string) ([]Item, error) {
 			return nil
 		}
 		item, verifyErr := s.Verify(result.Archive)
+		if errors.Is(verifyErr, ErrIncomplete) || errors.Is(verifyErr, os.ErrNotExist) {
+			return nil
+		}
 		if verifyErr != nil && item.Metadata.CreatedAt.IsZero() {
 			metadata, metadataErr := readManifest(result.Manifest)
 			if metadataErr == nil {
@@ -297,6 +365,14 @@ func (s *Service) List(root, database string) ([]Item, error) {
 		}
 		item.Result = result
 		item.ChecksumValid = verifyErr == nil && item.ChecksumValid
+		marker := artifactByPath(artifacts, result.Manifest)
+		stillMarker, markerErr := s.stillOwned(marker)
+		if markerErr != nil {
+			return markerErr
+		}
+		if !stillMarker {
+			return nil
+		}
 		items = append(items, item)
 		return nil
 	})
@@ -317,18 +393,15 @@ func (s *Service) List(root, database string) ([]Item, error) {
 // before before. It never follows symlinks or removes unrecognized files.
 func (s *Service) Prune(root string, before time.Time) ([]Result, error) {
 	removed := make([]Result, 0)
-	info, err := os.Lstat(root)
-	if errors.Is(err, os.ErrNotExist) {
+	canonicalRoot, err := s.canonicalRoot(root, false)
+	if errors.Is(err, errRootMissing) {
 		return removed, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("inspect archive root: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return removed, nil
+		return nil, err
 	}
 
-	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(canonicalRoot, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -343,7 +416,7 @@ func (s *Service) Prune(root string, before time.Time) ([]Result, error) {
 		}
 
 		result := resultFromManifest(path)
-		complete, err := completeRegularArtifacts(result)
+		artifacts, complete, err := s.regularArtifactIdentities(result)
 		if err != nil {
 			return err
 		}
@@ -354,9 +427,13 @@ func (s *Service) Prune(root string, before time.Time) ([]Result, error) {
 		if err != nil || !metadata.CreatedAt.Before(before) {
 			return nil
 		}
-		for _, artifact := range []string{result.Manifest, result.Checksum, result.Archive} {
-			if err := os.Remove(artifact); err != nil {
-				return fmt.Errorf("remove archive artifact %q: %w", artifact, err)
+		for _, path := range []string{result.Manifest, result.Checksum, result.Archive} {
+			wasRemoved, err := s.removeOwned(artifactByPath(artifacts, path))
+			if err != nil {
+				return fmt.Errorf("remove archive artifact %q: %w", path, err)
+			}
+			if !wasRemoved {
+				return fmt.Errorf("archive artifact ownership changed before prune: %q", path)
 			}
 		}
 		removed = append(removed, result)
@@ -419,68 +496,209 @@ func resultFromManifest(manifestPath string) Result {
 	return resultFromArchive(archivePath)
 }
 
-func ensureAbsent(result Result) error {
-	for _, path := range []string{result.Archive, result.Checksum, result.Manifest} {
-		if err := ensurePathAbsent(path); err != nil {
-			return err
+func (s *Service) canonicalRoot(root string, create bool) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", errors.New("archive root is empty")
+	}
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve archive root: %w", err)
+	}
+	if create {
+		if err := s.ensureRoot(absolute); err != nil {
+			return "", err
+		}
+	} else if _, err := os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
+		return "", errRootMissing
+	} else if err != nil {
+		return "", fmt.Errorf("inspect archive root: %w", err)
+	}
+	canonical, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		if !create && errors.Is(err, os.ErrNotExist) {
+			return "", errRootMissing
+		}
+		return "", fmt.Errorf("canonicalize archive root: %w", err)
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return "", fmt.Errorf("inspect canonical archive root: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("archive root is not a directory: %q", canonical)
+	}
+	return filepath.Clean(canonical), nil
+}
+
+func (s *Service) ensureRoot(root string) error {
+	missing := make([]string, 0)
+	current := filepath.Clean(root)
+	for {
+		info, err := os.Stat(current)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("archive root ancestor is not a directory: %q", current)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect archive root ancestor %q: %w", current, err)
+		}
+		missing = append(missing, current)
+		parent := filepath.Dir(current)
+		if parent == current {
+			return fmt.Errorf("cannot find existing ancestor for archive root %q", root)
+		}
+		current = parent
+	}
+	ops := s.effectiveOps()
+	for index := len(missing) - 1; index >= 0; index-- {
+		path := missing[index]
+		if err := os.Mkdir(path, 0o700); err != nil {
+			if !errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("create archive root directory %q: %w", path, err)
+			}
+			info, statErr := os.Stat(path)
+			if statErr != nil || !info.IsDir() {
+				return fmt.Errorf("archive root path changed during creation: %q", path)
+			}
+		}
+		if err := ops.syncDir(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("sync new archive root parent %q: %w", filepath.Dir(path), err)
 		}
 	}
 	return nil
 }
 
-func ensurePathAbsent(path string) error {
-	_, err := os.Lstat(path)
-	if err == nil {
-		return fmt.Errorf("archive artifact already exists: %q", path)
+func (s *Service) ensureArchiveDirectory(root, database string, at time.Time) (string, error) {
+	components := []string{database, at.Format("2006"), at.Format("01"), at.Format("02")}
+	current := root
+	ops := s.effectiveOps()
+	for _, component := range components {
+		next := filepath.Join(current, component)
+		info, err := ops.lstat(next)
+		created := false
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Mkdir(next, 0o700); err != nil {
+				if !errors.Is(err, os.ErrExist) {
+					return "", fmt.Errorf("create archive directory %q: %w", next, err)
+				}
+			}
+			created = true
+			info, err = ops.lstat(next)
+		}
+		if err != nil {
+			return "", fmt.Errorf("inspect archive directory %q: %w", next, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("unsafe symlink in archive hierarchy: %q", next)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("archive hierarchy component is not a directory: %q", next)
+		}
+		if err := os.Chmod(next, 0o700); err != nil {
+			return "", fmt.Errorf("set archive directory permissions %q: %w", next, err)
+		}
+		if created {
+			if err := ops.syncDir(current); err != nil {
+				return "", fmt.Errorf("sync new archive directory parent %q: %w", current, err)
+			}
+		}
+		current = next
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect archive artifact %q: %w", path, err)
-	}
-	return nil
+	return current, nil
 }
 
-func writeSyncedPart(directory, basename string, contents []byte) (string, error) {
-	file, err := os.CreateTemp(directory, "."+basename+".*.part")
+func (s *Service) createPart(directory, pattern string) (archiveFile, ownedFile, error) {
+	ops := s.effectiveOps()
+	file, err := ops.createTemp(directory, pattern)
 	if err != nil {
-		return "", err
+		return nil, ownedFile{}, err
 	}
 	path := file.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = file.Close()
-			_ = os.Remove(path)
-		}
-	}()
+	identity, statErr := file.Stat()
+	if statErr != nil {
+		closeErr := file.Close()
+		removeErr := ops.remove(path)
+		syncErr := ops.syncDir(directory)
+		return nil, ownedFile{}, errors.Join(statErr, closeErr, removeErr, syncErr)
+	}
+	owned := ownedFile{path: path, identity: identity}
 	if err := os.Chmod(path, 0o600); err != nil {
-		return "", err
+		closeErr := file.Close()
+		return nil, owned, errors.Join(err, closeErr)
 	}
-	if _, err := file.Write(contents); err != nil {
-		return "", err
-	}
-	if err := file.Sync(); err != nil {
-		return "", err
-	}
-	if err := file.Close(); err != nil {
-		return "", err
-	}
-	ok = true
-	return path, nil
+	return file, owned, nil
 }
 
-func createFinalizeClaim(path string) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("archive is already being finalized: %q", path)
+func (s *Service) writeSyncedPart(directory, basename string, contents []byte) (ownedFile, error) {
+	file, owned, err := s.createPart(directory, "."+basename+".*.part")
+	if err != nil {
+		return owned, err
+	}
+	_, writeErr := file.Write(contents)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	return owned, errors.Join(writeErr, syncErr, closeErr)
+}
+
+func (s *Service) publishNoReplace(part ownedFile, final string) (ownedFile, error) {
+	if part.path == "" || part.identity == nil {
+		return ownedFile{}, errors.New("cannot publish unowned archive part")
+	}
+	ops := s.effectiveOps()
+	if err := ops.link(part.path, final); err != nil {
+		return ownedFile{}, fmt.Errorf("publish archive artifact without replacement %q: %w", final, err)
+	}
+	published := ownedFile{path: final, identity: part.identity}
+	finalOwned, ownershipErr := s.stillOwned(published)
+	if ownershipErr != nil || !finalOwned {
+		syncErr := ops.syncDir(filepath.Dir(final))
+		if ownershipErr == nil {
+			ownershipErr = fmt.Errorf("published artifact was replaced before commit: %q", final)
+		}
+		return published, errors.Join(ownershipErr, syncErr)
+	}
+	partOwned, ownershipErr := s.stillOwned(part)
+	var removeErr error
+	if partOwned {
+		removeErr = ops.remove(part.path)
+	} else if ownershipErr == nil {
+		ownershipErr = fmt.Errorf("archive part ownership changed before unlink: %q", part.path)
+	}
+	syncErr := ops.syncDir(filepath.Dir(final))
+	if err := errors.Join(ownershipErr, removeErr, syncErr); err != nil {
+		return published, fmt.Errorf("commit archive artifact %q: %w", final, err)
+	}
+	return published, nil
+}
+
+func (s *Service) stillOwned(owned ownedFile) (bool, error) {
+	if owned.path == "" || owned.identity == nil {
+		return false, nil
+	}
+	info, err := s.effectiveOps().lstat(owned.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("create archive finalize claim: %w", err)
+		return false, fmt.Errorf("inspect owned file %q: %w", owned.path, err)
 	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return fmt.Errorf("close archive finalize claim: %w", err)
+	return info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() && os.SameFile(owned.identity, info), nil
+}
+
+func (s *Service) removeOwned(owned ownedFile) (bool, error) {
+	isOwned, err := s.stillOwned(owned)
+	if err != nil || !isOwned {
+		return false, err
 	}
-	return nil
+	ops := s.effectiveOps()
+	removeErr := ops.remove(owned.path)
+	syncErr := ops.syncDir(filepath.Dir(owned.path))
+	if err := errors.Join(removeErr, syncErr); err != nil {
+		return false, fmt.Errorf("remove owned file %q: %w", owned.path, err)
+	}
+	return true, nil
 }
 
 func syncDirectory(path string) error {
@@ -509,25 +727,42 @@ func digestFile(path string) ([sha256.Size]byte, error) {
 	return digest, nil
 }
 
-func completeRegularArtifacts(result Result) (bool, error) {
+func (s *Service) regularArtifactIdentities(result Result) ([]ownedFile, bool, error) {
+	artifacts := make([]ownedFile, 0, 3)
+	ops := s.effectiveOps()
 	for _, path := range []string{result.Archive, result.Checksum, result.Manifest} {
-		info, err := os.Lstat(path)
+		info, err := ops.lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return artifacts, false, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("inspect archive artifact %q: %w", path, err)
+			return artifacts, false, fmt.Errorf("inspect archive artifact %q: %w", path, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return false, nil
+			return artifacts, false, nil
+		}
+		artifacts = append(artifacts, ownedFile{path: path, identity: info})
+	}
+	return artifacts, true, nil
+}
+
+func (s *Service) completeRegularArtifacts(result Result) (bool, error) {
+	_, complete, err := s.regularArtifactIdentities(result)
+	return complete, err
+}
+
+func artifactByPath(artifacts []ownedFile, path string) ownedFile {
+	for _, artifact := range artifacts {
+		if artifact.path == path {
+			return artifact
 		}
 	}
-	return true, nil
+	return ownedFile{}
 }
 
 func readChecksum(path string) ([sha256.Size]byte, string, error) {
 	var digest [sha256.Size]byte
-	contents, err := os.ReadFile(path)
+	contents, err := readLimitedFile(path, maxChecksumBytes, "checksum")
 	if err != nil {
 		return digest, "", err
 	}
@@ -576,7 +811,7 @@ func readAndValidateManifest(result Result) (Manifest, error) {
 		return manifest, fmt.Errorf("unsupported manifest format version %d", manifest.FormatVersion)
 	}
 	if manifest.Database != database {
-		return manifest, fmt.Errorf("manifest database %q does not match archive database %q", manifest.Database, database)
+		return manifest, errors.New("manifest database does not match archive filename")
 	}
 	if manifest.CreatedAt.UTC().Format(timestampLayout) != at.Format(timestampLayout) {
 		return manifest, fmt.Errorf("manifest creation time %s does not match archive time %s", manifest.CreatedAt, at)
@@ -586,11 +821,11 @@ func readAndValidateManifest(result Result) (Manifest, error) {
 
 func readManifest(path string) (Manifest, error) {
 	var manifest Manifest
-	file, err := os.Open(path)
+	contents, err := readLimitedFile(path, maxManifestBytes, "manifest")
 	if err != nil {
 		return manifest, err
 	}
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(contents))
 	decoder.DisallowUnknownFields()
 	decodeErr := decoder.Decode(&manifest)
 	if decodeErr == nil {
@@ -603,8 +838,23 @@ func readManifest(path string) (Manifest, error) {
 			}
 		}
 	}
+	return manifest, decodeErr
+}
+
+func readLimitedFile(path string, maximum int, label string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	contents, readErr := io.ReadAll(io.LimitReader(file, int64(maximum)+1))
 	closeErr := file.Close()
-	return manifest, errors.Join(decodeErr, closeErr)
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	if len(contents) > maximum {
+		return nil, fmt.Errorf("%s exceeds %d bytes", label, maximum)
+	}
+	return contents, nil
 }
 
 func archiveIdentity(archivePath string) (time.Time, string, error) {

@@ -53,3 +53,4 @@ wheels/
 # 项目特定文件
 config.ini
 *.log
+.worktrees/

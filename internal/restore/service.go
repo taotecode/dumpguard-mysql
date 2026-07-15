@@ -1,0 +1,714 @@
+// Package restore coordinates verified full logical restores.
+package restore
+
+import (
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/taotecode/dumpguard-mysql/internal/archive"
+	"github.com/taotecode/dumpguard-mysql/internal/backup"
+	"github.com/taotecode/dumpguard-mysql/internal/lock"
+	"github.com/taotecode/dumpguard-mysql/internal/mysql"
+	"github.com/taotecode/dumpguard-mysql/internal/runner"
+)
+
+const defaultMySQLCommand = "mysql"
+
+var (
+	// ErrPreRestoreBackup identifies a requested protective backup that did not
+	// complete. The underlying backup error remains available through errors.Is.
+	ErrPreRestoreBackup = errors.New("pre-restore backup failed")
+)
+
+// Request describes one verified full-archive restore.
+type Request struct {
+	Archive         string
+	Database        mysql.Database
+	CreatePreBackup bool
+	PreBackupRoot   string
+	At              time.Time
+}
+
+// Result reports the protective backup and post-restore database state. A
+// successful restore never exposes a temporary SQL path; failures expose a
+// retained path through Failure instead.
+type Result struct {
+	PreBackup    []archive.Item
+	Verification mysql.Verification
+	SQLFile      string
+}
+
+// Failure reports the stage that failed and, once extraction has started, the
+// private SQL file retained for diagnosis or retry.
+type Failure struct {
+	Stage   string
+	SQLFile string
+	Err     error
+
+	sensitiveValues []string
+}
+
+// Error returns a credential-redacted diagnostic.
+func (failure *Failure) Error() string {
+	if failure == nil {
+		return "restore failed"
+	}
+	message := "restore failed"
+	if failure.Stage != "" {
+		message = fmt.Sprintf("restore failed at %s", failure.Stage)
+	}
+	if failure.SQLFile != "" {
+		message += fmt.Sprintf("; SQL retained at %q", failure.SQLFile)
+	}
+	if failure.Err != nil {
+		message += ": " + failure.Err.Error()
+	}
+	return runner.RedactText(message, failure.sensitiveValues)
+}
+
+// Unwrap preserves errors.Is and errors.As for the underlying operation.
+func (failure *Failure) Unwrap() error {
+	if failure == nil {
+		return nil
+	}
+	return failure.Err
+}
+
+// PreBackupper is the subset of backup.Service used for a protective backup.
+type PreBackupper interface {
+	Backup(context.Context, backup.Request) (backup.Result, error)
+}
+
+// Service coordinates archive verification, optional protective backup,
+// private extraction, MySQL import, and post-restore verification.
+type Service struct {
+	Runner       runner.Executor
+	Client       *mysql.Client
+	Archives     *archive.Service
+	PreBackupper PreBackupper
+	TempRoot     string
+
+	ops fileOps
+}
+
+type syncedFile interface {
+	io.Writer
+	Name() string
+	Sync() error
+	Close() error
+}
+
+type statReadCloser interface {
+	io.ReadCloser
+	Stat() (os.FileInfo, error)
+}
+
+type fileOps struct {
+	mkdirTemp   func(string, string) (string, error)
+	mkdirAll    func(string, os.FileMode) error
+	createTemp  func(string, string) (syncedFile, error)
+	createFile  func(string) (syncedFile, error)
+	openRead    func(string) (statReadCloser, error)
+	openFile    func(string) (io.ReadCloser, error)
+	openPrivate func(string) (io.ReadCloser, error)
+	openSQL     func(string) (io.ReadCloser, error)
+	chmod       func(string, os.FileMode) error
+	lstat       func(string) (os.FileInfo, error)
+	stat        func(string) (os.FileInfo, error)
+	removeAll   func(string) error
+}
+
+// NewService constructs a restore service and supplies production defaults for
+// omitted dependencies. The default protective backup shares the same MySQL
+// client so command and credential configuration stay consistent.
+func NewService(executor runner.Executor, archives *archive.Service) *Service {
+	if executor == nil {
+		executor = runner.New()
+	}
+	if archives == nil {
+		archives = archive.New()
+	}
+	client := mysql.New(executor)
+	preBackup := backup.NewService(executor, archives, lock.New())
+	preBackup.Client = client
+	return &Service{
+		Runner:       executor,
+		Client:       client,
+		Archives:     archives,
+		PreBackupper: preBackup,
+		ops:          defaultFileOps(),
+	}
+}
+
+// Restore verifies and imports one full logical archive. It does not prompt or
+// read standard input; confirmation belongs to the CLI layer.
+func (service *Service) Restore(ctx context.Context, request Request) (result Result, retErr error) {
+	if err := validateRequest(request); err != nil {
+		return result, err
+	}
+	if service == nil {
+		return result, errors.New("restore service is nil")
+	}
+	if service.Archives == nil {
+		return result, errors.New("restore archive service is nil")
+	}
+
+	verified, err := service.Archives.Verify(request.Archive)
+	if err != nil {
+		return result, service.failure("verify archive", "", err)
+	}
+	if !verified.ChecksumValid {
+		return result, service.failure("verify archive", "", archive.ErrChecksumMismatch)
+	}
+	if verified.SHA256 == "" {
+		return result, service.failure("verify archive", "", errors.New("verified archive SHA-256 is empty"))
+	}
+	if verified.Metadata.Database != request.Database.Name {
+		return result, service.failure(
+			"validate archive target",
+			"",
+			fmt.Errorf(
+				"archive database %q does not match target database %q",
+				verified.Metadata.Database,
+				request.Database.Name,
+			),
+		)
+	}
+	if err := service.validateDependencies(request.CreatePreBackup); err != nil {
+		return result, err
+	}
+	ops := service.effectiveOps()
+	tempRoot, err := resolveRestorePaths(request, service.TempRoot, ops)
+	if err != nil {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return result, service.failure("check context", "", err)
+	}
+
+	if request.CreatePreBackup {
+		backupResult, err := service.PreBackupper.Backup(ctx, backup.Request{
+			Root:       request.PreBackupRoot,
+			Connection: request.Database,
+			At:         request.At,
+		})
+		result.PreBackup = backupResult.Items
+		if err != nil {
+			return result, service.failure(
+				"create pre-restore backup",
+				"",
+				errors.Join(ErrPreRestoreBackup, err),
+			)
+		}
+	}
+
+	archivePath := verified.Result.Archive
+	if archivePath == "" {
+		archivePath = request.Archive
+	}
+	archiveIdentity, err := ops.lstat(archivePath)
+	if err != nil {
+		return result, service.failure("reverify archive", "", err)
+	}
+	if archiveIdentity.Mode()&os.ModeSymlink != 0 || !archiveIdentity.Mode().IsRegular() {
+		return result, service.failure("reverify archive", "", fmt.Errorf("verified archive is not a regular file: %q", archivePath))
+	}
+	reverified, err := service.Archives.Verify(archivePath)
+	if err != nil {
+		return result, service.failure("reverify archive", "", err)
+	}
+	if !reverified.ChecksumValid {
+		return result, service.failure("reverify archive", "", archive.ErrChecksumMismatch)
+	}
+	if reverified.Metadata.Database != request.Database.Name {
+		return result, service.failure(
+			"validate archive target",
+			"",
+			fmt.Errorf(
+				"archive database %q does not match target database %q",
+				reverified.Metadata.Database,
+				request.Database.Name,
+			),
+		)
+	}
+	source, err := ops.openRead(archivePath)
+	if err != nil {
+		return result, service.failure("open verified archive", "", err)
+	}
+	openedIdentity, statErr := source.Stat()
+	if statErr != nil {
+		closeErr := source.Close()
+		return result, service.failure("open verified archive", "", errors.Join(statErr, closeErr))
+	}
+	if !os.SameFile(archiveIdentity, openedIdentity) {
+		closeErr := source.Close()
+		return result, service.failure(
+			"open verified archive",
+			"",
+			errors.Join(errors.New("archive identity changed after verification"), closeErr),
+		)
+	}
+
+	tempDirectory, err := ops.mkdirTemp(tempRoot, "dumpguard-restore-*")
+	if err != nil {
+		return result, service.failure("create temporary directory", "", errors.Join(err, source.Close()))
+	}
+	if err := ops.chmod(tempDirectory, 0o700); err != nil {
+		closeErr := source.Close()
+		cleanupErr := ops.removeAll(tempDirectory)
+		return result, service.failure("secure temporary directory", "", errors.Join(err, closeErr, cleanupErr))
+	}
+
+	privateResult, err := privateArchiveResult(tempDirectory, reverified.Result, reverified.Metadata)
+	if err != nil {
+		closeErr := source.Close()
+		return result, service.failure(
+			"create private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, errors.Join(err, closeErr)),
+		)
+	}
+	if err := createPrivateArchiveHierarchy(tempDirectory, filepath.Dir(privateResult.Archive), ops); err != nil {
+		closeErr := source.Close()
+		return result, service.failure(
+			"create private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, errors.Join(err, closeErr)),
+		)
+	}
+	if err := copyPrivateArtifact(source, privateResult.Archive, 0, ops); err != nil {
+		return result, service.failure(
+			"create private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, err),
+		)
+	}
+	for _, artifact := range []struct {
+		source      string
+		destination string
+		limit       int64
+	}{
+		{source: reverified.Result.Checksum, destination: privateResult.Checksum, limit: archive.MaxChecksumBytes},
+		{source: reverified.Result.Manifest, destination: privateResult.Manifest, limit: archive.MaxManifestBytes},
+	} {
+		reader, openErr := openPrivateArtifact(artifact.source, ops)
+		if openErr != nil {
+			return result, service.failure(
+				"create private archive snapshot",
+				"",
+				privateSnapshotError(tempDirectory, openErr),
+			)
+		}
+		if err := copyPrivateArtifact(reader, artifact.destination, artifact.limit, ops); err != nil {
+			return result, service.failure(
+				"create private archive snapshot",
+				"",
+				privateSnapshotError(tempDirectory, err),
+			)
+		}
+	}
+
+	privateItem, err := service.Archives.Verify(privateResult.Archive)
+	if err != nil {
+		return result, service.failure(
+			"verify private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, err),
+		)
+	}
+	if privateItem.Result != privateResult {
+		return result, service.failure(
+			"validate private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, fmt.Errorf(
+				"private archive result = %#v, want %#v",
+				privateItem.Result,
+				privateResult,
+			)),
+		)
+	}
+	if privateItem.SHA256 == "" || privateItem.SHA256 != verified.SHA256 {
+		return result, service.failure(
+			"validate private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, fmt.Errorf(
+				"private archive digest changed after initial verification: got %q, want %q",
+				privateItem.SHA256,
+				verified.SHA256,
+			)),
+		)
+	}
+	if !reflect.DeepEqual(privateItem.Metadata, verified.Metadata) {
+		return result, service.failure(
+			"validate private archive snapshot",
+			"",
+			privateSnapshotError(tempDirectory, errors.New("private archive metadata changed after initial verification")),
+		)
+	}
+
+	sqlFile, err := ops.createTemp(tempDirectory, "restore-*.sql")
+	if err != nil {
+		return result, service.failure("create temporary SQL", "", privateSnapshotError(tempDirectory, err))
+	}
+	sqlPath := sqlFile.Name()
+	if err := ops.chmod(sqlPath, 0o600); err != nil {
+		closeErr := sqlFile.Close()
+		return result, service.failure("secure temporary SQL", sqlPath, errors.Join(err, closeErr))
+	}
+
+	privateSource, err := ops.openPrivate(privateItem.Result.Archive)
+	if err != nil {
+		syncErr := sqlFile.Sync()
+		closeErr := sqlFile.Close()
+		return result, service.failure("extract archive", sqlPath, errors.Join(err, syncErr, closeErr))
+	}
+	if err := extractArchive(privateSource, sqlFile); err != nil {
+		return result, service.failure("extract archive", sqlPath, err)
+	}
+
+	quotedDatabase, err := mysql.QuoteIdentifier(request.Database.Name)
+	if err != nil {
+		return result, service.failure("quote target database", sqlPath, err)
+	}
+	serverDatabase := request.Database
+	serverDatabase.Name = ""
+	serverArgs, err := service.Client.MysqlArgs(serverDatabase)
+	if err != nil {
+		return result, service.failure("build create database command", sqlPath, err)
+	}
+	serverArgs = append(serverArgs, "--execute=CREATE DATABASE IF NOT EXISTS "+quotedDatabase)
+	_, err = service.Runner.Run(ctx, runner.Command{
+		Name:            mysqlCommandName(service.Client.MySQLCommand),
+		Args:            serverArgs,
+		SensitiveValues: []string{service.Client.CredentialFile},
+	})
+	if err != nil {
+		return result, service.failure("create target database", sqlPath, err)
+	}
+
+	importArgs, err := service.Client.MysqlArgs(request.Database)
+	if err != nil {
+		return result, service.failure("build import command", sqlPath, err)
+	}
+	input, err := ops.openSQL(sqlPath)
+	if err != nil {
+		return result, service.failure("open temporary SQL", sqlPath, err)
+	}
+	_, runErr := service.Runner.Run(ctx, runner.Command{
+		Name:            mysqlCommandName(service.Client.MySQLCommand),
+		Args:            importArgs,
+		Stdin:           input,
+		SensitiveValues: []string{service.Client.CredentialFile},
+	})
+	closeErr := input.Close()
+	if err := errors.Join(runErr, closeErr); err != nil {
+		return result, service.failure("import SQL", sqlPath, err)
+	}
+
+	verification, err := service.Client.VerifyDatabase(ctx, request.Database)
+	if err != nil {
+		return result, service.failure("verify restored database", sqlPath, err)
+	}
+	result.Verification = verification
+
+	if err := ops.removeAll(tempDirectory); err != nil {
+		retainedPath := sqlPath
+		info, statErr := ops.lstat(sqlPath)
+		switch {
+		case errors.Is(statErr, os.ErrNotExist):
+			retainedPath = ""
+		case statErr != nil:
+			retainedPath = ""
+			err = errors.Join(err, fmt.Errorf("inspect temporary SQL after cleanup failure: %w", statErr))
+		case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
+			retainedPath = ""
+			err = errors.Join(err, errors.New("temporary SQL is no longer a regular file after cleanup failure"))
+		}
+		return result, service.failure("clean up temporary SQL", retainedPath, err)
+	}
+	return result, nil
+}
+
+func (service *Service) validateDependencies(requirePreBackup bool) error {
+	if service.Runner == nil {
+		return errors.New("restore runner is nil")
+	}
+	if service.Client == nil {
+		return errors.New("restore MySQL client is nil")
+	}
+	if service.Client.Runner == nil {
+		return errors.New("restore MySQL client runner is nil")
+	}
+	if requirePreBackup && service.PreBackupper == nil {
+		return errors.New("restore pre-backupper is nil")
+	}
+	return nil
+}
+
+func (service *Service) failure(stage, sqlPath string, err error) *Failure {
+	var sensitive []string
+	if service != nil && service.Client != nil {
+		sensitive = []string{service.Client.CredentialFile}
+	}
+	return &Failure{
+		Stage:           stage,
+		SQLFile:         sqlPath,
+		Err:             err,
+		sensitiveValues: sensitive,
+	}
+}
+
+func validateRequest(request Request) error {
+	if strings.TrimSpace(request.Archive) == "" {
+		return errors.New("restore archive path must not be empty")
+	}
+	if !filepath.IsAbs(request.Archive) {
+		return errors.New("restore archive path must be absolute")
+	}
+	if err := mysql.ValidateIdentifier(request.Database.Name); err != nil {
+		return fmt.Errorf("validate restore database identifier: %w", err)
+	}
+	if !request.At.IsZero() {
+		year := request.At.UTC().Year()
+		if year < 1 || year > 9999 {
+			return fmt.Errorf("restore time UTC year must be between 1 and 9999, got %d", year)
+		}
+	}
+	return nil
+}
+
+func resolveRestorePaths(request Request, root string, ops fileOps) (string, error) {
+	if request.CreatePreBackup && !filepath.IsAbs(request.PreBackupRoot) {
+		return "", errors.New("restore pre-backup root must be an absolute path")
+	}
+	if root == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(root) {
+		return "", errors.New("restore temporary root must be an absolute path")
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve restore temporary root: %w", err)
+	}
+	canonical, err = filepath.Abs(canonical)
+	if err != nil {
+		return "", fmt.Errorf("make restore temporary root absolute: %w", err)
+	}
+	canonical = filepath.Clean(canonical)
+	info, err := ops.stat(canonical)
+	if err != nil {
+		return "", fmt.Errorf("inspect restore temporary root: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("restore temporary root is not a directory: %q", canonical)
+	}
+	return canonical, nil
+}
+
+func extractArchive(source io.ReadCloser, sqlFile syncedFile) error {
+	zipReader, gzipOpenErr := gzip.NewReader(source)
+	var copyErr, gzipCloseErr error
+	if gzipOpenErr == nil {
+		_, copyErr = io.Copy(sqlFile, zipReader)
+		gzipCloseErr = zipReader.Close()
+	}
+	sourceCloseErr := source.Close()
+	syncErr := sqlFile.Sync()
+	sqlCloseErr := sqlFile.Close()
+	return errors.Join(gzipOpenErr, copyErr, gzipCloseErr, sourceCloseErr, syncErr, sqlCloseErr)
+}
+
+func privateArchiveResult(directory string, source archive.Result, metadata archive.Manifest) (archive.Result, error) {
+	archivePath := archive.Path(directory, metadata.Database, metadata.CreatedAt)
+	if archivePath == "" {
+		return archive.Result{}, errors.New("verified archive metadata does not produce a safe private path")
+	}
+	result := archive.Result{
+		Archive:  archivePath,
+		Checksum: archivePath + ".sha256",
+		Manifest: strings.TrimSuffix(archivePath, ".sql.gz") + ".manifest.json",
+	}
+	for _, pair := range []struct {
+		source      string
+		destination string
+	}{
+		{source: source.Archive, destination: result.Archive},
+		{source: source.Checksum, destination: result.Checksum},
+		{source: source.Manifest, destination: result.Manifest},
+	} {
+		if pair.source == "" || filepath.Base(pair.source) != filepath.Base(pair.destination) {
+			return archive.Result{}, fmt.Errorf(
+				"verified archive basename %q does not match private basename %q",
+				filepath.Base(pair.source),
+				filepath.Base(pair.destination),
+			)
+		}
+	}
+	return result, nil
+}
+
+func createPrivateArchiveHierarchy(root, directory string, ops fileOps) error {
+	relative, err := filepath.Rel(root, directory)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return errors.New("private archive hierarchy escapes the temporary directory")
+	}
+	if err := ops.mkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	current := root
+	for _, component := range strings.Split(relative, string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		if err := ops.chmod(current, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openPrivateArtifact(path string, ops fileOps) (io.ReadCloser, error) {
+	identity, err := ops.lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if identity.Mode()&os.ModeSymlink != 0 || !identity.Mode().IsRegular() {
+		return nil, fmt.Errorf("snapshot source artifact is not a regular file: %q", path)
+	}
+	reader, err := ops.openFile(path)
+	if err != nil {
+		return nil, err
+	}
+	statter, ok := reader.(interface {
+		Stat() (os.FileInfo, error)
+	})
+	if !ok {
+		return nil, errors.Join(errors.New("snapshot source does not support file identity checks"), reader.Close())
+	}
+	openedIdentity, statErr := statter.Stat()
+	if statErr != nil {
+		return nil, errors.Join(statErr, reader.Close())
+	}
+	if openedIdentity.Mode()&os.ModeSymlink != 0 || !openedIdentity.Mode().IsRegular() || !os.SameFile(identity, openedIdentity) {
+		return nil, errors.Join(errors.New("snapshot source artifact identity changed before opening"), reader.Close())
+	}
+	return reader, nil
+}
+
+func copyPrivateArtifact(source io.ReadCloser, destination string, limit int64, ops fileOps) error {
+	file, createErr := ops.createFile(destination)
+	if createErr != nil {
+		return errors.Join(createErr, source.Close())
+	}
+	chmodErr := ops.chmod(destination, 0o600)
+	var copyErr error
+	if chmodErr == nil {
+		reader := io.Reader(source)
+		if limit > 0 {
+			reader = io.LimitReader(source, limit+1)
+		}
+		var copied int64
+		copied, copyErr = io.Copy(file, reader)
+		if copyErr == nil && limit > 0 && copied > limit {
+			copyErr = fmt.Errorf("snapshot artifact %q exceeds snapshot limit of %d bytes", filepath.Base(destination), limit)
+		}
+	}
+	syncErr := file.Sync()
+	fileCloseErr := file.Close()
+	sourceCloseErr := source.Close()
+	return errors.Join(chmodErr, copyErr, syncErr, fileCloseErr, sourceCloseErr)
+}
+
+func privateSnapshotError(directory string, err error) error {
+	return fmt.Errorf("private archive snapshot retained at %q: %w", directory, err)
+}
+
+func defaultFileOps() fileOps {
+	return fileOps{
+		mkdirTemp: os.MkdirTemp,
+		mkdirAll:  os.MkdirAll,
+		createTemp: func(directory, pattern string) (syncedFile, error) {
+			return os.CreateTemp(directory, pattern)
+		},
+		createFile: func(path string) (syncedFile, error) {
+			return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		},
+		openRead: func(path string) (statReadCloser, error) {
+			return os.Open(path)
+		},
+		openFile: func(path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		},
+		openPrivate: func(path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		},
+		openSQL: func(path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		},
+		chmod:     os.Chmod,
+		lstat:     os.Lstat,
+		stat:      os.Stat,
+		removeAll: os.RemoveAll,
+	}
+}
+
+func (service *Service) effectiveOps() fileOps {
+	defaults := defaultFileOps()
+	if service == nil {
+		return defaults
+	}
+	ops := service.ops
+	if ops.mkdirTemp == nil {
+		ops.mkdirTemp = defaults.mkdirTemp
+	}
+	if ops.mkdirAll == nil {
+		ops.mkdirAll = defaults.mkdirAll
+	}
+	if ops.createTemp == nil {
+		ops.createTemp = defaults.createTemp
+	}
+	if ops.createFile == nil {
+		ops.createFile = defaults.createFile
+	}
+	if ops.openRead == nil {
+		ops.openRead = defaults.openRead
+	}
+	if ops.openFile == nil {
+		ops.openFile = defaults.openFile
+	}
+	if ops.openPrivate == nil {
+		ops.openPrivate = defaults.openPrivate
+	}
+	if ops.openSQL == nil {
+		ops.openSQL = defaults.openSQL
+	}
+	if ops.chmod == nil {
+		ops.chmod = defaults.chmod
+	}
+	if ops.lstat == nil {
+		ops.lstat = defaults.lstat
+	}
+	if ops.stat == nil {
+		ops.stat = defaults.stat
+	}
+	if ops.removeAll == nil {
+		ops.removeAll = defaults.removeAll
+	}
+	return ops
+}
+
+func mysqlCommandName(configured string) string {
+	if strings.TrimSpace(configured) == "" {
+		return defaultMySQLCommand
+	}
+	return configured
+}
+
+var _ PreBackupper = (*backup.Service)(nil)

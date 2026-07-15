@@ -1,0 +1,1233 @@
+package restore
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/taotecode/dumpguard-mysql/internal/archive"
+	"github.com/taotecode/dumpguard-mysql/internal/backup"
+	"github.com/taotecode/dumpguard-mysql/internal/mysql"
+	"github.com/taotecode/dumpguard-mysql/internal/runner"
+	"github.com/taotecode/dumpguard-mysql/internal/testutil"
+)
+
+var restoreTestAt = time.Date(2026, time.July, 15, 9, 10, 11, 0, time.FixedZone("CST", 8*60*60))
+
+const restoreTestSQL = "CREATE TABLE widgets (id bigint primary key);\nINSERT INTO widgets VALUES (1);\n"
+
+type fakePreBackupper struct {
+	calls  []backup.Request
+	result backup.Result
+	err    error
+	hook   func(context.Context, backup.Request) (backup.Result, error)
+}
+
+func (fake *fakePreBackupper) Backup(ctx context.Context, request backup.Request) (backup.Result, error) {
+	fake.calls = append(fake.calls, request)
+	if fake.hook != nil {
+		return fake.hook(ctx, request)
+	}
+	return fake.result, fake.err
+}
+
+type restoreObservation struct {
+	stdin          string
+	sqlFile        string
+	sqlMode        os.FileMode
+	tempDirectory  string
+	tempMode       os.FileMode
+	artifactModes  map[string]os.FileMode
+	directoryModes map[string]os.FileMode
+	createCommands []runner.Command
+	importCommands []runner.Command
+	verifyCommands []runner.Command
+}
+
+func TestNewServiceSuppliesProductionDependencies(t *testing.T) {
+	service := NewService(nil, nil)
+
+	if service == nil || service.Runner == nil || service.Client == nil || service.Archives == nil || service.PreBackupper == nil {
+		t.Fatalf("NewService(nil, nil) = %#v, want complete production dependencies", service)
+	}
+	if service.Client.Runner != service.Runner {
+		t.Fatal("NewService() MySQL client and restore service use different runners")
+	}
+}
+
+func TestRestoreVerifiesArchiveBeforePreBackupOrMySQL(t *testing.T) {
+	tests := []struct {
+		name   string
+		tamper func(t *testing.T, result archive.Result)
+		wantIs error
+	}{
+		{
+			name: "checksum mismatch",
+			tamper: func(t *testing.T, result archive.Result) {
+				t.Helper()
+				file, err := os.OpenFile(result.Archive, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatalf("os.OpenFile() error = %v", err)
+				}
+				if _, err := file.WriteString("tampered"); err != nil {
+					t.Fatalf("WriteString() error = %v", err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatalf("Close() error = %v", err)
+				}
+			},
+			wantIs: archive.ErrChecksumMismatch,
+		},
+		{
+			name: "invalid manifest",
+			tamper: func(t *testing.T, result archive.Result) {
+				t.Helper()
+				if err := os.WriteFile(result.Manifest, []byte("{not-json\n"), 0o600); err != nil {
+					t.Fatalf("os.WriteFile() error = %v", err)
+				}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			archives, result := seedRestoreArchive(t, restoreTestSQL)
+			test.tamper(t, result)
+			fakeRunner := &testutil.FakeRunner{}
+			preBackup := &fakePreBackupper{}
+			service := NewService(fakeRunner, archives)
+			service.PreBackupper = preBackup
+
+			_, err := service.Restore(context.Background(), Request{
+				Archive:         result.Archive,
+				Database:        restoreDatabase(),
+				CreatePreBackup: true,
+				PreBackupRoot:   t.TempDir(),
+				At:              restoreTestAt,
+			})
+			if err == nil {
+				t.Fatal("Restore() error = nil, want archive verification failure")
+			}
+			if test.wantIs != nil && !errors.Is(err, test.wantIs) {
+				t.Fatalf("Restore() error = %v, want errors.Is(%v)", err, test.wantIs)
+			}
+			if len(preBackup.calls) != 0 {
+				t.Fatalf("Restore() pre-backup calls = %#v, want none", preBackup.calls)
+			}
+			if len(fakeRunner.Calls) != 0 {
+				t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsArchiveForAnotherDatabaseBeforePreBackupOrMySQL(t *testing.T) {
+	archives, archived := seedRestoreArchiveForDatabase(t, "source", restoreTestSQL)
+	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
+	preBackup := &fakePreBackupper{}
+	service := NewService(fakeRunner, archives)
+	service.PreBackupper = preBackup
+	service.TempRoot = t.TempDir()
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:         archived.Archive,
+		Database:        restoreDatabase(),
+		CreatePreBackup: true,
+		PreBackupRoot:   t.TempDir(),
+		At:              restoreTestAt,
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not match target") {
+		t.Fatalf("Restore() error = %v, want archive/target mismatch", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "validate archive target" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want target-validation stage without SQL path", failure)
+	}
+	if len(preBackup.calls) != 0 {
+		t.Fatalf("Restore() pre-backup calls = %#v, want none", preBackup.calls)
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestorePreBackupFailureStopsBeforeMySQLAndPreservesErrorChain(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	credential := "/secure/pre-backup-secret.cnf"
+	cause := errors.New("backup failed with " + credential)
+	partial := archive.Item{Metadata: archive.Manifest{Database: "app"}}
+	preBackup := &fakePreBackupper{
+		result: backup.Result{Items: []archive.Item{partial}},
+		err:    cause,
+	}
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	service.Client.CredentialFile = credential
+	service.PreBackupper = preBackup
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:         archived.Archive,
+		Database:        restoreDatabase(),
+		CreatePreBackup: true,
+		PreBackupRoot:   t.TempDir(),
+		At:              restoreTestAt,
+	})
+	if !errors.Is(err, ErrPreRestoreBackup) || !errors.Is(err, cause) {
+		t.Fatalf("Restore() error = %v, want ErrPreRestoreBackup and cause", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("Restore() error type = %T, want *Failure", err)
+	}
+	if failure.Stage != "create pre-restore backup" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want pre-backup stage without SQL path", failure)
+	}
+	if strings.Contains(err.Error(), credential) {
+		t.Fatalf("Restore() error leaked credential: %v", err)
+	}
+	if got, want := result.PreBackup, []archive.Item{partial}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Restore() pre-backup result = %#v, want %#v", got, want)
+	}
+	if result.SQLFile != "" {
+		t.Fatalf("Restore() result SQLFile = %q, want empty", result.SQLFile)
+	}
+	if len(preBackup.calls) != 1 {
+		t.Fatalf("Restore() pre-backup calls = %d, want 1", len(preBackup.calls))
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreCreatesExactlyOnePreBackupWithTargetRequest(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 7)
+	preItem := archive.Item{Metadata: archive.Manifest{Database: "app"}, ChecksumValid: true}
+	preBackup := &fakePreBackupper{result: backup.Result{Items: []archive.Item{preItem}}}
+	service := NewService(fakeRunner, archives)
+	service.PreBackupper = preBackup
+	service.TempRoot = t.TempDir()
+	database := restoreDatabase()
+	root := t.TempDir()
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:         archived.Archive,
+		Database:        database,
+		CreatePreBackup: true,
+		PreBackupRoot:   root,
+		At:              restoreTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	if len(preBackup.calls) != 1 {
+		t.Fatalf("Restore() pre-backup calls = %d, want 1", len(preBackup.calls))
+	}
+	wantRequest := backup.Request{Root: root, Connection: database, At: restoreTestAt}
+	if !reflect.DeepEqual(preBackup.calls[0], wantRequest) {
+		t.Fatalf("pre-backup request = %#v, want %#v", preBackup.calls[0], wantRequest)
+	}
+	if got, want := result.PreBackup, []archive.Item{preItem}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Restore() pre-backup result = %#v, want %#v", got, want)
+	}
+	assertSuccessfulRestoreResult(t, result, 7)
+	assertSuccessfulRunnerStages(t, observation)
+}
+
+func TestRestoreReverifiesArchiveAfterPreBackupBeforeMySQL(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner := &testutil.FakeRunner{}
+	preBackup := &fakePreBackupper{
+		hook: func(context.Context, backup.Request) (backup.Result, error) {
+			rewriteGzip(t, archived.Archive, "DROP TABLE widgets;\n")
+			return backup.Result{}, nil
+		},
+	}
+	service := NewService(fakeRunner, archives)
+	service.PreBackupper = preBackup
+	service.TempRoot = t.TempDir()
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:         archived.Archive,
+		Database:        restoreDatabase(),
+		CreatePreBackup: true,
+		PreBackupRoot:   t.TempDir(),
+		At:              restoreTestAt,
+	})
+	if !errors.Is(err, archive.ErrChecksumMismatch) {
+		t.Fatalf("Restore() error = %v, want checksum mismatch after pre-backup mutation", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "reverify archive" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want reverify stage without SQL path", failure)
+	}
+	if len(preBackup.calls) != 1 {
+		t.Fatalf("Restore() pre-backup calls = %d, want 1", len(preBackup.calls))
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreRejectsArchiveABABetweenReverifyAndOpen(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	malicious := filepath.Join(t.TempDir(), filepath.Base(archived.Archive))
+	rewriteGzip(t, malicious, "DROP DATABASE app;\n")
+	trustedBackup := archived.Archive + ".trusted"
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	originalLstat := service.ops.lstat
+	lstatSwapped := false
+	service.ops.lstat = func(path string) (os.FileInfo, error) {
+		if path != archived.Archive || lstatSwapped {
+			return originalLstat(path)
+		}
+		lstatSwapped = true
+		if err := os.Rename(archived.Archive, trustedBackup); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(malicious, archived.Archive); err != nil {
+			return nil, err
+		}
+		maliciousIdentity, err := os.Lstat(archived.Archive)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.Rename(archived.Archive, malicious); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(trustedBackup, archived.Archive); err != nil {
+			return nil, err
+		}
+		return maliciousIdentity, nil
+	}
+	service.ops.openRead = func(path string) (statReadCloser, error) {
+		if err := os.Rename(path, trustedBackup); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(malicious, path); err != nil {
+			return nil, err
+		}
+		return os.Open(path)
+	}
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, archive.ErrChecksumMismatch) {
+		t.Fatalf("Restore() error = %v, want private snapshot checksum mismatch", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "verify private archive snapshot" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want private-snapshot verification without SQL path", failure)
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreRejectsCompleteDifferentTripletAfterInitialVerification(t *testing.T) {
+	archives, trusted := seedRestoreArchiveWithMetadata(t, restoreTestSQL, "8.0.42")
+	_, malicious := seedRestoreArchiveWithMetadata(t, "DROP DATABASE app;\n", "8.0.42")
+	fakeRunner := &testutil.FakeRunner{}
+	preBackup := &fakePreBackupper{
+		hook: func(context.Context, backup.Request) (backup.Result, error) {
+			swapArchiveTriplet(t, trusted, malicious)
+			return backup.Result{}, nil
+		},
+	}
+	service := NewService(fakeRunner, archives)
+	service.PreBackupper = preBackup
+	service.TempRoot = t.TempDir()
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:         trusted.Archive,
+		Database:        restoreDatabase(),
+		CreatePreBackup: true,
+		PreBackupRoot:   t.TempDir(),
+		At:              restoreTestAt,
+	})
+	if err == nil || !strings.Contains(err.Error(), "digest changed") {
+		t.Fatalf("Restore() error = %v, want private snapshot digest change", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "validate private archive snapshot" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want private-snapshot validation without SQL path", failure)
+	}
+	if len(preBackup.calls) != 1 {
+		t.Fatalf("Restore() pre-backup calls = %d, want 1", len(preBackup.calls))
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreRejectsOversizedSnapshotSidecarsBeforeSQLOrMySQL(t *testing.T) {
+	tests := []struct {
+		name  string
+		path  func(archive.Result) string
+		limit int
+	}{
+		{name: "checksum", path: func(result archive.Result) string { return result.Checksum }, limit: archive.MaxChecksumBytes},
+		{name: "manifest", path: func(result archive.Result) string { return result.Manifest }, limit: archive.MaxManifestBytes},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			archives, archived := seedRestoreArchive(t, restoreTestSQL)
+			target := test.path(archived)
+			fakeRunner := &testutil.FakeRunner{}
+			service := NewService(fakeRunner, archives)
+			service.TempRoot = t.TempDir()
+			originalOpen := service.ops.openFile
+			service.ops.openFile = func(path string) (io.ReadCloser, error) {
+				if path == target {
+					if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, test.limit+1), 0o600); err != nil {
+						return nil, err
+					}
+				}
+				return originalOpen(path)
+			}
+
+			_, err := service.Restore(context.Background(), Request{
+				Archive:  archived.Archive,
+				Database: restoreDatabase(),
+				At:       restoreTestAt,
+			})
+			if err == nil || !strings.Contains(err.Error(), "exceeds snapshot limit") {
+				t.Fatalf("Restore() error = %v, want bounded %s snapshot error", err, test.name)
+			}
+			var failure *Failure
+			if !errors.As(err, &failure) || failure.Stage != "create private archive snapshot" || failure.SQLFile != "" {
+				t.Fatalf("Restore() failure = %#v, want bounded snapshot-copy stage without SQL", failure)
+			}
+			if len(fakeRunner.Calls) != 0 {
+				t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsSnapshotSidecarSymlinkBeforeOpening(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink behavior is platform-specific")
+	}
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	external := filepath.Join(t.TempDir(), "external-checksum")
+	contents, err := os.ReadFile(archived.Checksum)
+	if err != nil {
+		t.Fatalf("os.ReadFile(checksum) error = %v", err)
+	}
+	if err := os.WriteFile(external, contents, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(external checksum) error = %v", err)
+	}
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	originalLstat := service.ops.lstat
+	replaced := false
+	service.ops.lstat = func(path string) (os.FileInfo, error) {
+		if path == archived.Checksum && !replaced {
+			replaced = true
+			if err := os.Remove(path); err != nil {
+				return nil, err
+			}
+			if err := os.Symlink(external, path); err != nil {
+				return nil, err
+			}
+		}
+		return originalLstat(path)
+	}
+
+	_, err = service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Restore() error = %v, want sidecar regular-file rejection", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "create private archive snapshot" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want snapshot-copy stage without SQL", failure)
+	}
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreSkipsPreBackupWhenDisabled(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 1)
+	preBackup := &fakePreBackupper{err: errors.New("must not be called")}
+	service := NewService(fakeRunner, archives)
+	service.PreBackupper = preBackup
+	service.TempRoot = t.TempDir()
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:         archived.Archive,
+		Database:        restoreDatabase(),
+		CreatePreBackup: false,
+		PreBackupRoot:   "relative-root-is-ignored",
+		At:              restoreTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	if len(preBackup.calls) != 0 {
+		t.Fatalf("Restore() pre-backup calls = %#v, want none", preBackup.calls)
+	}
+	if result.PreBackup != nil {
+		t.Fatalf("Restore() pre-backup result = %#v, want nil", result.PreBackup)
+	}
+}
+
+func TestRestoreUsesServerScopeCreateThenTargetImportAndVerify(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 12)
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	service.Client.MySQLCommand = "/opt/mysql/bin/custom-mysql"
+	service.Client.CredentialFile = "/secure/client.cnf"
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	assertSuccessfulRestoreResult(t, result, 12)
+	assertSuccessfulRunnerStages(t, observation)
+
+	create := observation.createCommands[0]
+	wantServerArgs := []string{
+		"--defaults-extra-file=/secure/client.cnf",
+		"--host", "db.example.test",
+		"--port", "3307",
+		"--user", "restore_user",
+		"--execute=CREATE DATABASE IF NOT EXISTS `app`",
+	}
+	if create.Name != service.Client.MySQLCommand || !reflect.DeepEqual(create.Args, wantServerArgs) {
+		t.Fatalf("create command = %q %#v, want %q %#v", create.Name, create.Args, service.Client.MySQLCommand, wantServerArgs)
+	}
+	if containsArgumentPrefix(create.Args, "--database=") {
+		t.Fatalf("create command selected a database: %#v", create.Args)
+	}
+	assertSensitiveValues(t, create, service.Client.CredentialFile)
+
+	importCommand := observation.importCommands[0]
+	wantImportArgs := []string{
+		"--defaults-extra-file=/secure/client.cnf",
+		"--host", "db.example.test",
+		"--port", "3307",
+		"--user", "restore_user",
+		"--database=app",
+	}
+	if importCommand.Name != service.Client.MySQLCommand || !reflect.DeepEqual(importCommand.Args, wantImportArgs) {
+		t.Fatalf("import command = %q %#v, want %q %#v", importCommand.Name, importCommand.Args, service.Client.MySQLCommand, wantImportArgs)
+	}
+	assertSensitiveValues(t, importCommand, service.Client.CredentialFile)
+	if observation.stdin != restoreTestSQL {
+		t.Fatalf("import stdin = %q, want %q", observation.stdin, restoreTestSQL)
+	}
+
+	verify := observation.verifyCommands[0]
+	if verify.Name != service.Client.MySQLCommand || !containsArgument(verify.Args, "--database=app") ||
+		!containsArgument(verify.Args, "--execute=SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()") {
+		t.Fatalf("verify command = %q %#v, want target table-count query", verify.Name, verify.Args)
+	}
+	assertSensitiveValues(t, verify, service.Client.CredentialFile)
+}
+
+func TestRestoreTemporaryArtifactsArePrivateAndRemovedAfterSuccess(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 2)
+	tempRoot := t.TempDir()
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = tempRoot
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	if observation.sqlMode.Perm() != 0o600 {
+		t.Fatalf("temporary SQL mode = %#o, want 0600", observation.sqlMode.Perm())
+	}
+	if observation.tempMode.Perm() != 0o700 {
+		t.Fatalf("temporary directory mode = %#o, want 0700", observation.tempMode.Perm())
+	}
+	for _, path := range []string{archived.Archive, archived.Checksum, archived.Manifest} {
+		name := filepath.Base(path)
+		mode, ok := observation.artifactModes[name]
+		if !ok {
+			t.Fatalf("private snapshot is missing %q: %#v", name, observation.artifactModes)
+		}
+		if mode.Perm() != 0o600 {
+			t.Fatalf("private snapshot %q mode = %#o, want 0600", name, mode.Perm())
+		}
+	}
+	for path, mode := range observation.directoryModes {
+		if mode.Perm() != 0o700 {
+			t.Fatalf("private snapshot directory %q mode = %#o, want 0700", path, mode.Perm())
+		}
+	}
+	if result.SQLFile != "" {
+		t.Fatalf("Restore() SQLFile = %q, want empty after success", result.SQLFile)
+	}
+	if _, err := os.Lstat(observation.sqlFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary SQL still exists or stat failed: %v", err)
+	}
+	if _, err := os.Lstat(observation.tempDirectory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary directory still exists or stat failed: %v", err)
+	}
+	entries, err := os.ReadDir(tempRoot)
+	if err != nil {
+		t.Fatalf("os.ReadDir() error = %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("temporary root entries = %#v, want none", entries)
+	}
+}
+
+func TestRestorePinsCanonicalTempRootBeforeSymlinkRetarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink permissions are platform-specific")
+	}
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 2)
+	originalTarget := t.TempDir()
+	newTarget := t.TempDir()
+	link := filepath.Join(t.TempDir(), "restore-temp")
+	if err := os.Symlink(originalTarget, link); err != nil {
+		t.Fatalf("os.Symlink() error = %v", err)
+	}
+	canonicalOriginal, err := filepath.EvalSymlinks(originalTarget)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks() error = %v", err)
+	}
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = link
+	var mkdirRoot string
+	service.ops.mkdirTemp = func(root, pattern string) (string, error) {
+		mkdirRoot = root
+		if err := os.Remove(link); err != nil {
+			return "", err
+		}
+		if err := os.Symlink(newTarget, link); err != nil {
+			return "", err
+		}
+		return os.MkdirTemp(root, pattern)
+	}
+
+	_, err = service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	if filepath.Clean(mkdirRoot) != filepath.Clean(canonicalOriginal) {
+		t.Fatalf("MkdirTemp root = %q, want pinned canonical root %q", mkdirRoot, canonicalOriginal)
+	}
+	entries, err := os.ReadDir(newTarget)
+	if err != nil {
+		t.Fatalf("os.ReadDir(new target) error = %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("retargeted symlink destination was touched: %#v", entries)
+	}
+}
+
+func TestRestoreExtractionFailuresRetainPrivateSQLWithoutCallingMySQL(t *testing.T) {
+	tests := []struct {
+		name     string
+		openRead func(string) (io.ReadCloser, error)
+		wantIs   error
+	}{
+		{
+			name: "corrupt gzip after verification",
+			openRead: func(string) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("not a gzip stream")), nil
+			},
+		},
+		{
+			name:   "archive close failure",
+			wantIs: errInjectedArchiveClose,
+			openRead: func(path string) (io.ReadCloser, error) {
+				file, err := os.Open(path)
+				if err != nil {
+					return nil, err
+				}
+				return &closeErrorReader{ReadCloser: file, err: errInjectedArchiveClose}, nil
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			archives, archived := seedRestoreArchive(t, restoreTestSQL)
+			fakeRunner := &testutil.FakeRunner{}
+			service := NewService(fakeRunner, archives)
+			service.TempRoot = t.TempDir()
+			service.ops.openPrivate = test.openRead
+
+			result, err := service.Restore(context.Background(), Request{
+				Archive:  archived.Archive,
+				Database: restoreDatabase(),
+				At:       restoreTestAt,
+			})
+			if err == nil {
+				t.Fatal("Restore() error = nil, want extraction failure")
+			}
+			if test.wantIs != nil && !errors.Is(err, test.wantIs) {
+				t.Fatalf("Restore() error = %v, want errors.Is(%v)", err, test.wantIs)
+			}
+			var failure *Failure
+			if !errors.As(err, &failure) {
+				t.Fatalf("Restore() error type = %T, want *Failure", err)
+			}
+			if failure.Stage != "extract archive" || failure.SQLFile == "" {
+				t.Fatalf("Restore() failure = %#v, want extraction stage with SQL path", failure)
+			}
+			if result.SQLFile != "" {
+				t.Fatalf("Restore() result SQLFile = %q, want failure path only in error", result.SQLFile)
+			}
+			assertRetainedPrivateSQL(t, failure.SQLFile)
+			if len(fakeRunner.Calls) != 0 {
+				t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+			}
+			if err := os.RemoveAll(filepath.Dir(failure.SQLFile)); err != nil {
+				t.Fatalf("cleanup retained SQL: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreMySQLAndVerificationFailuresRetainSQLAndErrorChain(t *testing.T) {
+	tests := []struct {
+		name      string
+		stage     string
+		wantCalls int
+		fail      func(runner.Command) bool
+	}{
+		{name: "create database", stage: "create target database", wantCalls: 1, fail: isCreateDatabaseCommand},
+		{name: "import SQL", stage: "import SQL", wantCalls: 2, fail: isImportCommand},
+		{name: "verify database", stage: "verify restored database", wantCalls: 3, fail: isVerifyDatabaseCommand},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			archives, archived := seedRestoreArchive(t, restoreTestSQL)
+			credential := "/secure/restore-credential.cnf"
+			cause := errors.New("injected failure containing " + credential)
+			fakeRunner := &testutil.FakeRunner{}
+			fakeRunner.Hook = func(_ context.Context, command runner.Command) (runner.Result, error) {
+				if test.fail(command) {
+					return runner.Result{}, cause
+				}
+				if isImportCommand(command) {
+					if _, err := io.ReadAll(command.Stdin); err != nil {
+						return runner.Result{}, err
+					}
+				}
+				if isVerifyDatabaseCommand(command) {
+					return runner.Result{Stdout: "4\n"}, nil
+				}
+				return runner.Result{}, nil
+			}
+			service := NewService(fakeRunner, archives)
+			service.Client.CredentialFile = credential
+			service.TempRoot = t.TempDir()
+
+			result, err := service.Restore(context.Background(), Request{
+				Archive:  archived.Archive,
+				Database: restoreDatabase(),
+				At:       restoreTestAt,
+			})
+			if !errors.Is(err, cause) {
+				t.Fatalf("Restore() error = %v, want errors.Is(cause)", err)
+			}
+			var failure *Failure
+			if !errors.As(err, &failure) {
+				t.Fatalf("Restore() error type = %T, want *Failure", err)
+			}
+			if failure.Stage != test.stage || failure.SQLFile == "" {
+				t.Fatalf("Restore() failure = %#v, want stage %q with SQL path", failure, test.stage)
+			}
+			if strings.Contains(err.Error(), credential) {
+				t.Fatalf("Restore() error leaked credential: %v", err)
+			}
+			if result.SQLFile != "" {
+				t.Fatalf("Restore() result SQLFile = %q, want empty", result.SQLFile)
+			}
+			assertRetainedSQLContents(t, failure.SQLFile, restoreTestSQL)
+			if got := len(fakeRunner.Calls); got != test.wantCalls {
+				t.Fatalf("Restore() runner calls = %d, want %d: %#v", got, test.wantCalls, fakeRunner.Calls)
+			}
+			if err := os.RemoveAll(filepath.Dir(failure.SQLFile)); err != nil {
+				t.Fatalf("cleanup retained SQL: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreCleanupFailureReturnsFailureAndRetainsSQL(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, _ := successfulRestoreRunner(t, restoreTestSQL, 5)
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	cleanupErr := errors.New("injected cleanup failure")
+	service.ops.removeAll = func(string) error {
+		return cleanupErr
+	}
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("Restore() error = %v, want errors.Is(cleanupErr)", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("Restore() error type = %T, want *Failure", err)
+	}
+	if failure.Stage != "clean up temporary SQL" || failure.SQLFile == "" {
+		t.Fatalf("Restore() failure = %#v, want cleanup stage with retained SQL", failure)
+	}
+	if result.SQLFile != "" {
+		t.Fatalf("Restore() result SQLFile = %q, want empty", result.SQLFile)
+	}
+	assertRetainedSQLContents(t, failure.SQLFile, restoreTestSQL)
+	if err := os.RemoveAll(filepath.Dir(failure.SQLFile)); err != nil {
+		t.Fatalf("cleanup retained SQL: %v", err)
+	}
+}
+
+func TestRestoreCleanupFailureDoesNotClaimAlreadyRemovedSQL(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner, observation := successfulRestoreRunner(t, restoreTestSQL, 5)
+	service := NewService(fakeRunner, archives)
+	service.TempRoot = t.TempDir()
+	cleanupErr := errors.New("cleanup failed after removing SQL")
+	service.ops.removeAll = func(string) error {
+		if err := os.Remove(observation.sqlFile); err != nil {
+			return errors.Join(cleanupErr, err)
+		}
+		return cleanupErr
+	}
+
+	result, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("Restore() error = %v, want cleanup error", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("Restore() error type = %T, want *Failure", err)
+	}
+	if failure.Stage != "clean up temporary SQL" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want cleanup stage without nonexistent SQL path", failure)
+	}
+	if result.SQLFile != "" {
+		t.Fatalf("Restore() result SQLFile = %q, want empty", result.SQLFile)
+	}
+	if _, statErr := os.Lstat(observation.sqlFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("removed SQL unexpectedly exists or stat failed: %v", statErr)
+	}
+	if err := os.RemoveAll(observation.tempDirectory); err != nil {
+		t.Fatalf("cleanup retained directory: %v", err)
+	}
+}
+
+func TestRestoreRejectsUnsafeRequestsBeforeSideEffects(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	nonDirectoryRoot := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(nonDirectoryRoot, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+	tests := []struct {
+		name       string
+		request    Request
+		tempRoot   string
+		wantInText string
+	}{
+		{name: "empty archive", request: Request{Database: restoreDatabase(), At: restoreTestAt}, wantInText: "archive"},
+		{name: "relative archive", request: Request{Archive: "relative.sql.gz", Database: restoreDatabase(), At: restoreTestAt}, wantInText: "absolute"},
+		{name: "unsafe database", request: Request{Archive: archived.Archive, Database: mysql.Database{Name: "app; DROP DATABASE app"}, At: restoreTestAt}, wantInText: "identifier"},
+		{name: "year zero", request: Request{Archive: archived.Archive, Database: restoreDatabase(), At: time.Date(0, time.January, 1, 0, 0, 0, 0, time.UTC)}, wantInText: "year"},
+		{name: "year too large", request: Request{Archive: archived.Archive, Database: restoreDatabase(), At: time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)}, wantInText: "year"},
+		{name: "relative pre-backup root", request: Request{Archive: archived.Archive, Database: restoreDatabase(), CreatePreBackup: true, PreBackupRoot: "relative", At: restoreTestAt}, wantInText: "pre-backup root"},
+		{name: "relative temp root", request: Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt}, tempRoot: "relative", wantInText: "temporary root"},
+		{name: "missing temp root", request: Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt}, tempRoot: filepath.Join(t.TempDir(), "missing"), wantInText: "temporary root"},
+		{name: "non-directory temp root", request: Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt}, tempRoot: nonDirectoryRoot, wantInText: "directory"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fakeRunner := &testutil.FakeRunner{}
+			preBackup := &fakePreBackupper{}
+			service := NewService(fakeRunner, archives)
+			service.PreBackupper = preBackup
+			service.TempRoot = test.tempRoot
+
+			_, err := service.Restore(context.Background(), test.request)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(test.wantInText)) {
+				t.Fatalf("Restore() error = %v, want text %q", err, test.wantInText)
+			}
+			if len(preBackup.calls) != 0 {
+				t.Fatalf("Restore() pre-backup calls = %#v, want none", preBackup.calls)
+			}
+			if len(fakeRunner.Calls) != 0 {
+				t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+			}
+		})
+	}
+}
+
+func TestRestoreChecksArchiveBeforeCanceledContextAndPreservesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("tampered archive wins because verification is first", func(t *testing.T) {
+		archives, archived := seedRestoreArchive(t, restoreTestSQL)
+		file, err := os.OpenFile(archived.Archive, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("os.OpenFile() error = %v", err)
+		}
+		if _, err := file.WriteString("tampered"); err != nil {
+			t.Fatalf("WriteString() error = %v", err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		fakeRunner := &testutil.FakeRunner{}
+		service := NewService(fakeRunner, archives)
+
+		_, err = service.Restore(ctx, Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt})
+		if !errors.Is(err, archive.ErrChecksumMismatch) || errors.Is(err, context.Canceled) {
+			t.Fatalf("Restore() error = %v, want checksum mismatch before context cancellation", err)
+		}
+		if len(fakeRunner.Calls) != 0 {
+			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+		}
+	})
+
+	t.Run("valid archive returns context cancellation without MySQL", func(t *testing.T) {
+		archives, archived := seedRestoreArchive(t, restoreTestSQL)
+		fakeRunner := &testutil.FakeRunner{}
+		service := NewService(fakeRunner, archives)
+
+		_, err := service.Restore(ctx, Request{Archive: archived.Archive, Database: restoreDatabase(), At: restoreTestAt})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Restore() error = %v, want context.Canceled", err)
+		}
+		if len(fakeRunner.Calls) != 0 {
+			t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+		}
+	})
+}
+
+func TestFailureRedactsSensitiveValuesAndSupportsErrorsIsAs(t *testing.T) {
+	credential := "/secure/never-print-me.cnf"
+	cause := errors.New("runner failed with " + credential)
+	failure := &Failure{
+		Stage:           "import SQL",
+		SQLFile:         "/private/tmp/restore.sql",
+		Err:             cause,
+		sensitiveValues: []string{credential},
+	}
+	wrapped := fmt.Errorf("outer restore error: %w", failure)
+
+	if strings.Contains(wrapped.Error(), credential) || !strings.Contains(wrapped.Error(), "[REDACTED]") {
+		t.Fatalf("Failure.Error() = %q, want redaction", wrapped.Error())
+	}
+	if !errors.Is(wrapped, cause) {
+		t.Fatalf("errors.Is(%v, cause) = false", wrapped)
+	}
+	var got *Failure
+	if !errors.As(wrapped, &got) || got != failure {
+		t.Fatalf("errors.As() = %#v, want original failure", got)
+	}
+}
+
+var errInjectedArchiveClose = errors.New("injected archive close failure")
+
+type closeErrorReader struct {
+	io.ReadCloser
+	err error
+}
+
+func (reader *closeErrorReader) Close() error {
+	return errors.Join(reader.ReadCloser.Close(), reader.err)
+}
+
+func seedRestoreArchive(t *testing.T, sql string) (*archive.Service, archive.Result) {
+	t.Helper()
+	return seedRestoreArchiveWithMetadata(t, sql, "8.0.42")
+}
+
+func seedRestoreArchiveForDatabase(t *testing.T, database, sql string) (*archive.Service, archive.Result) {
+	t.Helper()
+	archives := archive.New()
+	root := t.TempDir()
+	result, err := archives.Finalize(root, database, strings.NewReader(sql), archive.Manifest{
+		ServerVersion:   "8.0.42",
+		DumpToolVersion: "mysqldump Ver 8.0.42 for Linux on x86_64",
+		BinlogFile:      "binlog.000001",
+		BinlogPosition:  123,
+	}, restoreTestAt)
+	if err != nil {
+		t.Fatalf("archive.Finalize() error = %v", err)
+	}
+	return archives, result
+}
+
+func seedRestoreArchiveWithMetadata(t *testing.T, sql, serverVersion string) (*archive.Service, archive.Result) {
+	t.Helper()
+	archives := archive.New()
+	root := t.TempDir()
+	result, err := archives.Finalize(root, "app", strings.NewReader(sql), archive.Manifest{
+		ServerVersion:   serverVersion,
+		DumpToolVersion: "mysqldump Ver 8.0.42 for Linux on x86_64",
+		BinlogFile:      "binlog.000001",
+		BinlogPosition:  123,
+	}, restoreTestAt)
+	if err != nil {
+		t.Fatalf("archive.Finalize() error = %v", err)
+	}
+	return archives, result
+}
+
+func swapArchiveTriplet(t *testing.T, trusted, replacement archive.Result) {
+	t.Helper()
+	pairs := []struct {
+		trusted     string
+		replacement string
+	}{
+		{trusted: trusted.Archive, replacement: replacement.Archive},
+		{trusted: trusted.Checksum, replacement: replacement.Checksum},
+		{trusted: trusted.Manifest, replacement: replacement.Manifest},
+	}
+	for _, pair := range pairs {
+		if err := os.Rename(pair.trusted, pair.trusted+".trusted"); err != nil {
+			t.Fatalf("preserve trusted artifact %q: %v", pair.trusted, err)
+		}
+		if err := os.Rename(pair.replacement, pair.trusted); err != nil {
+			t.Fatalf("replace trusted artifact %q: %v", pair.trusted, err)
+		}
+	}
+}
+
+func rewriteGzip(t *testing.T, path, contents string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("os.OpenFile(%q) error = %v", path, err)
+	}
+	zipWriter := gzip.NewWriter(file)
+	if _, err := io.WriteString(zipWriter, contents); err != nil {
+		t.Fatalf("gzip WriteString() error = %v", err)
+	}
+	if err := zipWriter.Close(); err != nil {
+		t.Fatalf("gzip Close() error = %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("archive Close() error = %v", err)
+	}
+}
+
+func restoreDatabase() mysql.Database {
+	return mysql.Database{
+		Host: "db.example.test",
+		Port: 3307,
+		User: "restore_user",
+		Name: "app",
+	}
+}
+
+func successfulRestoreRunner(t *testing.T, wantSQL string, tableCount int) (*testutil.FakeRunner, *restoreObservation) {
+	t.Helper()
+	observation := &restoreObservation{}
+	fakeRunner := &testutil.FakeRunner{}
+	fakeRunner.Hook = func(_ context.Context, command runner.Command) (runner.Result, error) {
+		switch {
+		case isCreateDatabaseCommand(command):
+			observation.createCommands = append(observation.createCommands, command)
+			return runner.Result{}, nil
+		case isImportCommand(command):
+			observation.importCommands = append(observation.importCommands, command)
+			file, ok := command.Stdin.(*os.File)
+			if !ok {
+				return runner.Result{}, fmt.Errorf("import stdin type = %T, want *os.File", command.Stdin)
+			}
+			info, err := file.Stat()
+			if err != nil {
+				return runner.Result{}, err
+			}
+			parentInfo, err := os.Stat(filepath.Dir(file.Name()))
+			if err != nil {
+				return runner.Result{}, err
+			}
+			contents, err := io.ReadAll(file)
+			if err != nil {
+				return runner.Result{}, err
+			}
+			observation.stdin = string(contents)
+			observation.sqlFile = file.Name()
+			observation.sqlMode = info.Mode()
+			observation.tempDirectory = filepath.Dir(file.Name())
+			observation.tempMode = parentInfo.Mode()
+			observation.artifactModes = make(map[string]os.FileMode)
+			observation.directoryModes = make(map[string]os.FileMode)
+			if err := filepath.WalkDir(observation.tempDirectory, func(path string, entry os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if entry.IsDir() {
+					observation.directoryModes[path] = info.Mode()
+				} else {
+					observation.artifactModes[entry.Name()] = info.Mode()
+				}
+				return nil
+			}); err != nil {
+				return runner.Result{}, err
+			}
+			if observation.stdin != wantSQL {
+				return runner.Result{}, fmt.Errorf("import stdin = %q, want %q", observation.stdin, wantSQL)
+			}
+			return runner.Result{}, nil
+		case isVerifyDatabaseCommand(command):
+			observation.verifyCommands = append(observation.verifyCommands, command)
+			return runner.Result{Stdout: strconv.Itoa(tableCount) + "\n"}, nil
+		default:
+			return runner.Result{}, fmt.Errorf("unexpected command: %q %#v", command.Name, command.Args)
+		}
+	}
+	return fakeRunner, observation
+}
+
+func assertSuccessfulRunnerStages(t *testing.T, observation *restoreObservation) {
+	t.Helper()
+	if len(observation.createCommands) != 1 || len(observation.importCommands) != 1 || len(observation.verifyCommands) != 1 {
+		t.Fatalf("restore command stages = create:%d import:%d verify:%d, want one each",
+			len(observation.createCommands), len(observation.importCommands), len(observation.verifyCommands))
+	}
+}
+
+func assertSuccessfulRestoreResult(t *testing.T, result Result, tableCount int) {
+	t.Helper()
+	want := mysql.Verification{DatabaseExists: true, TableCount: tableCount}
+	if result.Verification != want {
+		t.Fatalf("Restore() verification = %#v, want %#v", result.Verification, want)
+	}
+	if result.SQLFile != "" {
+		t.Fatalf("Restore() SQLFile = %q, want empty", result.SQLFile)
+	}
+}
+
+func assertSensitiveValues(t *testing.T, command runner.Command, credential string) {
+	t.Helper()
+	if got, want := command.SensitiveValues, []string{credential}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command sensitive values = %#v, want %#v", got, want)
+	}
+}
+
+func assertRetainedPrivateSQL(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("retained SQL stat error = %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("retained SQL mode = %#o, want 0600", info.Mode().Perm())
+	}
+	parentInfo, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("retained SQL directory stat error = %v", err)
+	}
+	if parentInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("retained SQL directory mode = %#o, want 0700", parentInfo.Mode().Perm())
+	}
+}
+
+func assertRetainedSQLContents(t *testing.T, path, want string) {
+	t.Helper()
+	assertRetainedPrivateSQL(t, path)
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) error = %v", path, err)
+	}
+	if string(contents) != want {
+		t.Fatalf("retained SQL = %q, want %q", contents, want)
+	}
+}
+
+func isCreateDatabaseCommand(command runner.Command) bool {
+	return strings.HasPrefix(executeArgument(command), "CREATE DATABASE IF NOT EXISTS ")
+}
+
+func isImportCommand(command runner.Command) bool {
+	return command.Stdin != nil && containsArgument(command.Args, "--database=app")
+}
+
+func isVerifyDatabaseCommand(command runner.Command) bool {
+	return executeArgument(command) == "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"
+}
+
+func executeArgument(command runner.Command) string {
+	const prefix = "--execute="
+	for _, argument := range command.Args {
+		if strings.HasPrefix(argument, prefix) {
+			return strings.TrimPrefix(argument, prefix)
+		}
+	}
+	return ""
+}
+
+func containsArgument(arguments []string, want string) bool {
+	for _, argument := range arguments {
+		if argument == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsArgumentPrefix(arguments []string, prefix string) bool {
+	for _, argument := range arguments {
+		if strings.HasPrefix(argument, prefix) {
+			return true
+		}
+	}
+	return false
+}

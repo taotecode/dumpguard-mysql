@@ -266,6 +266,21 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 		cleanupErr := ops.removeAll(tempDirectory)
 		return result, service.failure("secure temporary directory", "", errors.Join(err, closeErr, cleanupErr))
 	}
+	var (
+		privateHierarchy string
+		sqlPath          string
+		retainSQL        bool
+	)
+	defer func() {
+		retErr = service.cleanupTemporaryRestore(
+			retErr,
+			tempDirectory,
+			privateHierarchy,
+			sqlPath,
+			retainSQL,
+			ops,
+		)
+	}()
 
 	privateResult, err := privateArchiveResult(tempDirectory, reverified.Result, reverified.Metadata)
 	if err != nil {
@@ -276,6 +291,7 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 			privateSnapshotError(tempDirectory, errors.Join(err, closeErr)),
 		)
 	}
+	privateHierarchy = filepath.Join(tempDirectory, reverified.Metadata.Database)
 	if err := createPrivateArchiveHierarchy(tempDirectory, filepath.Dir(privateResult.Archive), ops); err != nil {
 		closeErr := source.Close()
 		return result, service.failure(
@@ -358,11 +374,12 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 	if err != nil {
 		return result, service.failure("create temporary SQL", "", privateSnapshotError(tempDirectory, err))
 	}
-	sqlPath := sqlFile.Name()
+	sqlPath = sqlFile.Name()
 	if err := ops.chmod(sqlPath, 0o600); err != nil {
 		closeErr := sqlFile.Close()
 		return result, service.failure("secure temporary SQL", sqlPath, errors.Join(err, closeErr))
 	}
+	retainSQL = true
 
 	privateSource, err := ops.openPrivate(privateItem.Result.Archive)
 	if err != nil {
@@ -419,22 +436,86 @@ func (service *Service) Restore(ctx context.Context, request Request) (result Re
 	}
 	result.Verification = verification
 
-	if err := ops.removeAll(tempDirectory); err != nil {
-		retainedPath := sqlPath
-		info, statErr := ops.lstat(sqlPath)
-		switch {
-		case errors.Is(statErr, os.ErrNotExist):
-			retainedPath = ""
-		case statErr != nil:
-			retainedPath = ""
-			err = errors.Join(err, fmt.Errorf("inspect temporary SQL after cleanup failure: %w", statErr))
-		case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
-			retainedPath = ""
-			err = errors.Join(err, errors.New("temporary SQL is no longer a regular file after cleanup failure"))
-		}
-		return result, service.failure("clean up temporary SQL", retainedPath, err)
-	}
 	return result, nil
+}
+
+func (service *Service) cleanupTemporaryRestore(
+	retErr error,
+	tempDirectory string,
+	privateHierarchy string,
+	sqlPath string,
+	retainSQL bool,
+	ops fileOps,
+) error {
+	if retErr == nil {
+		cleanupErr := ops.removeAll(tempDirectory)
+		if cleanupErr == nil {
+			return nil
+		}
+		privateCleanupErr := removePrivateHierarchy(privateHierarchy, ops)
+		retainedPath, inspectErr := retainedRegularSQL(sqlPath, ops)
+		return service.failure(
+			"clean up temporary SQL",
+			retainedPath,
+			errors.Join(
+				fmt.Errorf("remove temporary restore directory %q: %w", tempDirectory, cleanupErr),
+				privateCleanupErr,
+				inspectErr,
+			),
+		)
+	}
+
+	var cleanupErr error
+	if retainSQL {
+		cleanupErr = removePrivateHierarchy(privateHierarchy, ops)
+	} else if err := ops.removeAll(tempDirectory); err != nil {
+		cleanupErr = fmt.Errorf("remove failed temporary restore directory %q: %w", tempDirectory, err)
+	}
+
+	retainedPath := ""
+	if retainSQL {
+		var inspectErr error
+		retainedPath, inspectErr = retainedRegularSQL(sqlPath, ops)
+		cleanupErr = errors.Join(cleanupErr, inspectErr)
+	}
+	return joinRestoreCleanup(retErr, retainedPath, cleanupErr)
+}
+
+func removePrivateHierarchy(path string, ops fileOps) error {
+	if path == "" {
+		return nil
+	}
+	if err := ops.removeAll(path); err != nil {
+		return fmt.Errorf("remove private archive snapshot %q: %w", path, err)
+	}
+	return nil
+}
+
+func retainedRegularSQL(path string, ops fileOps) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	info, err := ops.lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("inspect retained temporary SQL %q: %w", path, err)
+	case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
+		return "", fmt.Errorf("temporary SQL is no longer a regular file: %q", path)
+	default:
+		return path, nil
+	}
+}
+
+func joinRestoreCleanup(retErr error, retainedPath string, cleanupErr error) error {
+	var failure *Failure
+	if errors.As(retErr, &failure) {
+		failure.SQLFile = retainedPath
+		failure.Err = errors.Join(failure.Err, cleanupErr)
+		return retErr
+	}
+	return errors.Join(retErr, cleanupErr)
 }
 
 func (service *Service) validateDependencies(requirePreBackup bool) error {
@@ -695,7 +776,7 @@ func snapshotLimitError(path string, limit int64) error {
 }
 
 func privateSnapshotError(directory string, err error) error {
-	return fmt.Errorf("private archive snapshot retained at %q: %w", directory, err)
+	return fmt.Errorf("private archive snapshot failed in %q: %w", directory, err)
 }
 
 func defaultFileOps() fileOps {

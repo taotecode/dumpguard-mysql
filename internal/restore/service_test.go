@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -394,6 +395,98 @@ func TestRestoreRejectsSameInodeArchiveGrowthAtPinnedSize(t *testing.T) {
 	}
 }
 
+func TestRestoreCleansTemporaryDirectoryAfterSnapshotENOSPC(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	tempRoot := t.TempDir()
+	service.TempRoot = tempRoot
+	originalCreateFile := service.ops.createFile
+	service.ops.createFile = func(path string) (syncedFile, error) {
+		file, err := originalCreateFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return &writeErrorSyncedFile{syncedFile: file, writeErr: syscall.ENOSPC}, nil
+	}
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("Restore() error = %v, want ENOSPC", err)
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "create private archive snapshot" || failure.SQLFile != "" {
+		t.Fatalf("Restore() failure = %#v, want snapshot stage without SQL path", failure)
+	}
+	assertDirectoryEmpty(t, tempRoot)
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreCleansTemporaryDirectoryAfterSnapshotCancellation(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, strings.Repeat(restoreTestSQL, 256))
+	fakeRunner := &testutil.FakeRunner{}
+	service := NewService(fakeRunner, archives)
+	tempRoot := t.TempDir()
+	service.TempRoot = tempRoot
+	ctx, cancel := context.WithCancel(context.Background())
+	var source *cancelAfterFirstRestoreReadCloser
+	service.ops.openRead = func(path string) (statReadCloser, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		source = &cancelAfterFirstRestoreReadCloser{source: file, cancel: cancel, maximum: 16}
+		return &cancelAfterFirstStatReadCloser{cancelAfterFirstRestoreReadCloser: source, file: file}, nil
+	}
+
+	_, err := service.Restore(ctx, Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore() error = %v, want context.Canceled", err)
+	}
+	if source == nil || source.readCalls != 1 || source.eof || !source.closed {
+		t.Fatalf("Restore() snapshot source = %#v, want one read, no EOF, and close", source)
+	}
+	assertDirectoryEmpty(t, tempRoot)
+	if len(fakeRunner.Calls) != 0 {
+		t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
+	}
+}
+
+func TestRestoreSnapshotFailureJoinsCleanupError(t *testing.T) {
+	archives, archived := seedRestoreArchive(t, restoreTestSQL)
+	service := NewService(&testutil.FakeRunner{}, archives)
+	service.TempRoot = t.TempDir()
+	originalCreateFile := service.ops.createFile
+	service.ops.createFile = func(path string) (syncedFile, error) {
+		file, err := originalCreateFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return &writeErrorSyncedFile{syncedFile: file, writeErr: syscall.ENOSPC}, nil
+	}
+	cleanupErr := errors.New("injected snapshot cleanup failure")
+	service.ops.removeAll = func(string) error { return cleanupErr }
+
+	_, err := service.Restore(context.Background(), Request{
+		Archive:  archived.Archive,
+		Database: restoreDatabase(),
+		At:       restoreTestAt,
+	})
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, cleanupErr) {
+		t.Fatalf("Restore() error = %v, want ENOSPC and cleanup error", err)
+	}
+}
+
 func TestRestoreRejectsCompleteDifferentTripletAfterInitialVerification(t *testing.T) {
 	archives, trusted := seedRestoreArchiveWithMetadata(t, restoreTestSQL, "8.0.42")
 	_, malicious := seedRestoreArchiveWithMetadata(t, "DROP DATABASE app;\n", "8.0.42")
@@ -768,6 +861,7 @@ func TestRestoreExtractionFailuresRetainPrivateSQLWithoutCallingMySQL(t *testing
 				t.Fatalf("Restore() result SQLFile = %q, want failure path only in error", result.SQLFile)
 			}
 			assertRetainedPrivateSQL(t, failure.SQLFile)
+			assertDirectoryContainsOnlyFile(t, failure.SQLFile)
 			if len(fakeRunner.Calls) != 0 {
 				t.Fatalf("Restore() runner calls = %#v, want none", fakeRunner.Calls)
 			}
@@ -836,6 +930,7 @@ func TestRestoreMySQLAndVerificationFailuresRetainSQLAndErrorChain(t *testing.T)
 				t.Fatalf("Restore() result SQLFile = %q, want empty", result.SQLFile)
 			}
 			assertRetainedSQLContents(t, failure.SQLFile, restoreTestSQL)
+			assertDirectoryContainsOnlyFile(t, failure.SQLFile)
 			if got := len(fakeRunner.Calls); got != test.wantCalls {
 				t.Fatalf("Restore() runner calls = %d, want %d: %#v", got, test.wantCalls, fakeRunner.Calls)
 			}
@@ -1267,6 +1362,24 @@ func (reader *cancelAfterFirstRestoreReadCloser) Close() error {
 	return reader.source.Close()
 }
 
+type cancelAfterFirstStatReadCloser struct {
+	*cancelAfterFirstRestoreReadCloser
+	file *os.File
+}
+
+func (reader *cancelAfterFirstStatReadCloser) Stat() (os.FileInfo, error) {
+	return reader.file.Stat()
+}
+
+type writeErrorSyncedFile struct {
+	syncedFile
+	writeErr error
+}
+
+func (file *writeErrorSyncedFile) Write([]byte) (int, error) {
+	return 0, file.writeErr
+}
+
 func seedRestoreArchive(t *testing.T, sql string) (*archive.Service, archive.Result) {
 	t.Helper()
 	return seedRestoreArchiveWithMetadata(t, sql, "8.0.42")
@@ -1469,6 +1582,28 @@ func assertRetainedSQLContents(t *testing.T, path, want string) {
 	}
 	if string(contents) != want {
 		t.Fatalf("retained SQL = %q, want %q", contents, want)
+	}
+}
+
+func assertDirectoryEmpty(t *testing.T, path string) {
+	t.Helper()
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) error = %v", path, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("directory %q entries = %#v, want empty", path, entries)
+	}
+}
+
+func assertDirectoryContainsOnlyFile(t *testing.T, path string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("os.ReadDir(retained SQL directory) error = %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(path) || entries[0].IsDir() {
+		t.Fatalf("retained SQL directory entries = %#v, want only %q", entries, filepath.Base(path))
 	}
 }
 

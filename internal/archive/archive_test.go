@@ -1195,6 +1195,26 @@ func TestListContextHonorsCancellationAndRejectsNilContext(t *testing.T) {
 	}
 }
 
+func TestListContextPropagatesCancellationDuringFinalArchiveVerification(t *testing.T) {
+	service := New()
+	root := t.TempDir()
+	result := finalizeFixture(t, root, "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), strings.Repeat("dump", 1024))
+	ctx, cancel := context.WithCancel(context.Background())
+	originalOpen := service.ops.openRead
+	service.ops.openRead = func(path string) (io.ReadCloser, error) {
+		file, err := originalOpen(path)
+		if err != nil || path != result.Archive {
+			return file, err
+		}
+		return &cancelAfterFirstReadCloser{source: file, cancel: cancel, maximum: 16}, nil
+	}
+
+	items, err := service.ListContext(ctx, root, "app")
+	if !errors.Is(err, context.Canceled) || items != nil {
+		t.Fatalf("ListContext(cancel during verify) = %#v, %v, want nil items and context.Canceled", items, err)
+	}
+}
+
 func TestListSupportsSafeDatabaseNameContainingPart(t *testing.T) {
 	root := t.TempDir()
 	database := "sales.part"

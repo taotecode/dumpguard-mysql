@@ -82,10 +82,10 @@ Report vulnerabilities privately under [SECURITY.md](../SECURITY.md). Never comm
 
 ## Release process
 
-1. Confirm the version and review [CHANGELOG.md](../CHANGELOG.md).
+1. Confirm the version, write the matching bilingual section in [CHANGELOG.md](../CHANGELOG.md), and run `make check-release-notes VERSION=v0.1.0`.
 2. From a clean worktree, run `go test -race ./...`, `go vet ./...`, `make integration`, `make check-docs`, and `make check-repo`.
 3. Verify Linux and macOS builds for amd64 and arm64 and inspect `dumpguard version`.
 4. Merge reviewed changes to `main`, create an annotated semantic tag, and push it.
-5. Monitor the [Release workflow](../.github/workflows/release.yml) until GoReleaser succeeds.
+5. Monitor the [Release workflow](../.github/workflows/release.yml) until release-note extraction and GoReleaser succeed.
 6. Verify release notes, four archives, `checksums.txt`, and downloaded checksums.
 7. Record exceptions in [CHANGELOG.md](../CHANGELOG.md) and follow [SUPPORT.md](../SUPPORT.md).

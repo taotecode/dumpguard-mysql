@@ -8,7 +8,7 @@ VERSION_LDFLAGS := \
 	-X main.buildDate=$(BUILD_DATE)
 RELEASE_LDFLAGS := -s -w $(VERSION_LDFLAGS)
 
-.PHONY: build release test integration check-docs check-repo clean
+.PHONY: build release test integration check-docs check-release-notes check-repo clean
 
 build:
 	go build -ldflags "$(VERSION_LDFLAGS)" -o bin/$(APP) ./cmd/dumpguard
@@ -26,6 +26,11 @@ integration:
 
 check-docs:
 	@./scripts/check-docs.sh
+	@./scripts/test-extract-release-notes.sh
+
+check-release-notes:
+	@./scripts/extract-release-notes.sh "$(VERSION)" >/dev/null
+	@echo "release notes passed for $(VERSION)"
 
 check-repo:
 	@test -f LICENSE

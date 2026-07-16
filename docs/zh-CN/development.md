@@ -82,10 +82,10 @@ GitHub Actions 运行 unit、race、vet、repository、macOS 和 Docker matrix �
 
 ## 发布流程
 
-1. 确认版本，并审查 [CHANGELOG.md](../../CHANGELOG.md)。
+1. 确认版本，在 [CHANGELOG.md](../../CHANGELOG.md) 中编写对应的双语章节，并运行 `make check-release-notes VERSION=v0.1.0`。
 2. 在干净 worktree 中运行 `go test -race ./...`、`go vet ./...`、`make integration`、`make check-docs` 和 `make check-repo`。
 3. 校验 Linux 和 macOS 的 amd64、arm64 构建，并检查 `dumpguard version`。
 4. 将已审查变更合并到 `main`，创建 annotated semantic tag，并推送。
-5. 监督 [Release workflow](../../.github/workflows/release.yml)，直到 GoReleaser 成功。
+5. 监督 [Release workflow](../../.github/workflows/release.yml)，直到发布说明提取和 GoReleaser 均成功。
 6. 校验 release notes、四个平台归档、`checksums.txt` 和下载 checksum。
 7. 在 [CHANGELOG.md](../../CHANGELOG.md) 中记录例外，并遵循 [SUPPORT.md](../../SUPPORT.md)。

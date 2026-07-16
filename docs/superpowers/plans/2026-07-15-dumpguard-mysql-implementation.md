@@ -411,7 +411,7 @@ git commit -m "feat(恢复): 添加校验、保护性备份与验证流程"
 ### 任务 8：实现 PITR preview/apply
 
 **文件：**
-- 创建：`internal/pitr/service.go`、`internal/pitr/service_test.go`
+- 创建：`internal/pitr/service.go`、`internal/pitr/snapshot.go`、`internal/pitr/service_test.go`
 - 修改：`internal/mysql/client.go`、`internal/mysql/client_test.go`
 
 - [ ] **步骤 1：编写 PITR 失败测试**
@@ -489,17 +489,19 @@ type TempDirFactory func() (string, error)
   错误通过结构化 Failure 暴露阶段和路径。
 - `mysqlbinlog` 与 `mysql` 子进程环境必须移除 `MYSQL_PWD`、`DUMPGUARD_DB_PASSWORD`
   等密码变量；凭证只通过已校验的 option file 传递，`TZ=UTC` 不得重新引入敏感环境。
-- `Apply` 必须要求 64 位十六进制 `ExpectedSQLSHA256`；对 SQL 执行
-  `Lstat -> Open -> Fstat/SameFile`，拒绝 symlink/FIFO/目录及非私有权限，在同一打开
-  FD 上流式计算 SHA/摘要、seek 回起点，再作为 `mysql` 的 stdin。缺失或不匹配的 SHA
-  不得调用 MySQL。
+- `Apply` 必须要求 64 位十六进制 `ExpectedSQLSHA256`；对原 SQL 执行
+  `Lstat -> Open -> Fstat/SameFile`，拒绝 symlink/FIFO/目录及非私有权限。随后把原 SQL
+  流式复制到独立 `0700` 目录的 `0600` 私有快照并同时计算 SHA/摘要；摘要不匹配时零
+  MySQL。摘要一致后 seek 快照 FD 到起点、删除快照路径，再把同一快照 FD 作为 `mysql`
+  stdin，任何结果都清理快照目录。成功后重新校验原 SQL 的 identity 和 SHA，避免返回
+  已被替换或原地改写的路径。
 - 两者不做表名 grep，不执行 Shell，不远程拉取 binlog。事务完整性由官方
   `mysqlbinlog` 原样输出和任务 10 的真实 ROW binlog 集成测试证明，不自研解析器。
 
 必测边界包括：无效/无时区/小数秒/相等或逆序时间，不同 offset 的同一 instant，
 manifest 选择与空坐标，binlog 数字排序/断档/symlink/FIFO，超长 SQL 行与无末尾换行，
-preview 失败留存，apply 缺失/非法/不匹配 SHA 时零 MySQL，路径身份替换、context 取消、
-凭证不进入输出或错误。
+preview 失败留存，apply 缺失/非法/不匹配 SHA 时零 MySQL，路径身份替换、同 inode 原地
+改写、快照 unlink/清理失败、context 取消、凭证不进入输出或错误。
 
 - [ ] **步骤 4：运行测试确认通过**
 

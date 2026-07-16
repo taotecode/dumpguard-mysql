@@ -842,7 +842,7 @@ func TestApplyRejectsUnsafeSQLKindsAndPermissionsWithoutMySQL(t *testing.T) {
 	}
 }
 
-func TestApplyUsesHashedDescriptorAsMySQLStdin(t *testing.T) {
+func TestApplyUsesVerifiedSnapshotDescriptorAsMySQLStdin(t *testing.T) {
 	sql := "BEGIN\nCOMMIT/*!*/;\n"
 	path := filepath.Join(t.TempDir(), "preview.sql")
 	writePrivateFile(t, path, sql)
@@ -856,8 +856,8 @@ func TestApplyUsesHashedDescriptorAsMySQLStdin(t *testing.T) {
 		return file, err
 	}
 	fake.Hook = func(_ context.Context, command runner.Command) (runner.Result, error) {
-		if command.Stdin != opened {
-			t.Fatalf("mysql stdin = %T %p, want opened descriptor %T %p", command.Stdin, command.Stdin, opened, opened)
+		if command.Stdin == opened {
+			t.Fatalf("mysql stdin = original descriptor %T %p, want private snapshot", command.Stdin, command.Stdin)
 		}
 		contents, err := io.ReadAll(command.Stdin)
 		if err != nil {
@@ -878,6 +878,143 @@ func TestApplyUsesHashedDescriptorAsMySQLStdin(t *testing.T) {
 	if result.Lines != 2 || result.Transactions != 1 || result.SQLSHA256 != digestString(sql) {
 		t.Fatalf("Apply() = %#v, want matching streamed summary", result)
 	}
+}
+
+func TestApplyUsesUnlinkedSnapshotWhenOriginalIsModifiedDuringMySQLRun(t *testing.T) {
+	trustedSQL := "BEGIN\nCOMMIT/*!*/;\n"
+	replacementSQL := "DROP DATABASE app;\n"
+	directory := t.TempDir()
+	path := filepath.Join(directory, "preview.sql")
+	writePrivateFile(t, path, trustedSQL)
+	fake := &testutil.FakeRunner{}
+	service := NewService(fake, privateTempFactory(t))
+	var appliedSQL string
+	var snapshotPathStillExists bool
+	fake.Hook = func(_ context.Context, command runner.Command) (runner.Result, error) {
+		named, ok := command.Stdin.(interface{ Name() string })
+		if !ok {
+			return runner.Result{}, fmt.Errorf("mysql stdin %T has no Name method", command.Stdin)
+		}
+		_, statErr := os.Lstat(named.Name())
+		snapshotPathStillExists = statErr == nil
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return runner.Result{}, statErr
+		}
+		if err := os.WriteFile(path, []byte(replacementSQL), 0o600); err != nil {
+			return runner.Result{}, err
+		}
+		contents, err := io.ReadAll(command.Stdin)
+		appliedSQL = string(contents)
+		return runner.Result{}, err
+	}
+
+	_, err := service.Apply(context.Background(), Request{
+		Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(trustedSQL),
+	})
+	if appliedSQL != trustedSQL {
+		t.Fatalf("mysql stdin = %q, want verified snapshot %q", appliedSQL, trustedSQL)
+	}
+	if snapshotPathStillExists {
+		t.Fatal("mysql snapshot path still exists during execution, want unlinked descriptor")
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Stage != "validate applied SQL" || failure.SQLFile != "" {
+		t.Fatalf("Apply() error/failure = %v / %#v, want changed original path rejection", err, failure)
+	}
+	if got := string(readFile(t, path)); got != replacementSQL {
+		t.Fatalf("original SQL after injected write = %q, want %q", got, replacementSQL)
+	}
+}
+
+func TestApplyCleansPrivateSnapshotAfterMySQLFailure(t *testing.T) {
+	sql := "COMMIT/*!*/;\n"
+	path := filepath.Join(t.TempDir(), "preview.sql")
+	writePrivateFile(t, path, sql)
+	snapshotDirectory := privateTempDirectory(t)
+	cause := errors.New("injected mysql failure")
+	fake := &testutil.FakeRunner{Err: cause}
+	service := NewService(fake, func() (string, error) { return snapshotDirectory, nil })
+
+	_, err := service.Apply(context.Background(), Request{
+		Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(sql),
+	})
+	if !errors.Is(err, cause) {
+		t.Fatalf("Apply() error = %v, want mysql failure", err)
+	}
+	if _, statErr := os.Stat(snapshotDirectory); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("snapshot directory stat error = %v, want removal", statErr)
+	}
+	if got := string(readFile(t, path)); got != sql {
+		t.Fatalf("original SQL = %q, want retained %q", got, sql)
+	}
+}
+
+func TestApplyRejectsSnapshotDirectoryContainingOriginalSQL(t *testing.T) {
+	sql := "COMMIT/*!*/;\n"
+	directory := privateTempDirectory(t)
+	path := filepath.Join(directory, "preview.sql")
+	writePrivateFile(t, path, sql)
+	fake := &testutil.FakeRunner{}
+	service := NewService(fake, func() (string, error) { return directory, nil })
+
+	_, err := service.Apply(context.Background(), Request{
+		Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(sql),
+	})
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "contains the original") {
+		t.Fatalf("Apply() error = %v, want unsafe snapshot-directory rejection", err)
+	}
+	if len(fake.Calls) != 0 {
+		t.Fatalf("mysql calls = %#v, want none", fake.Calls)
+	}
+	if got := string(readFile(t, path)); got != sql {
+		t.Fatalf("original SQL = %q, want retained %q", got, sql)
+	}
+}
+
+func TestApplySnapshotCleanupErrorsArePreserved(t *testing.T) {
+	sql := "COMMIT/*!*/;\n"
+	path := filepath.Join(t.TempDir(), "preview.sql")
+	writePrivateFile(t, path, sql)
+
+	t.Run("unlink failure prevents mysql", func(t *testing.T) {
+		unlinkErr := errors.New("injected snapshot unlink failure")
+		fake := &testutil.FakeRunner{}
+		service := NewService(fake, privateTempFactory(t))
+		service.ops.remove = func(string) error { return unlinkErr }
+
+		_, err := service.Apply(context.Background(), Request{
+			Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(sql),
+		})
+		if !errors.Is(err, unlinkErr) {
+			t.Fatalf("Apply() error = %v, want unlink error", err)
+		}
+		if len(fake.Calls) != 0 {
+			t.Fatalf("mysql calls = %#v, want none", fake.Calls)
+		}
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.SQLFile != path {
+			t.Fatalf("Apply() failure = %#v, want retained original SQL", failure)
+		}
+	})
+
+	t.Run("directory cleanup joins mysql failure", func(t *testing.T) {
+		mysqlErr := errors.New("injected mysql failure")
+		cleanupErr := errors.New("injected snapshot directory cleanup failure")
+		fake := &testutil.FakeRunner{Err: mysqlErr}
+		service := NewService(fake, privateTempFactory(t))
+		service.ops.removeAll = func(string) error { return cleanupErr }
+
+		_, err := service.Apply(context.Background(), Request{
+			Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(sql),
+		})
+		if !errors.Is(err, mysqlErr) || !errors.Is(err, cleanupErr) {
+			t.Fatalf("Apply() error = %v, want mysql and cleanup errors", err)
+		}
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.SQLFile != path {
+			t.Fatalf("Apply() failure = %#v, want retained original SQL", failure)
+		}
+	})
 }
 
 func TestApplyRejectsPathIdentityReplacement(t *testing.T) {
@@ -1097,6 +1234,21 @@ func TestNewServiceProvidesDefaultsAndReportsMissingInjectedDependencies(t *test
 	if _, err := fixture.service.Preview(context.Background(), fixture.request); err == nil || !strings.Contains(strings.ToLower(err.Error()), "archive") {
 		t.Fatalf("Preview(nil archives) error = %v, want clear dependency error", err)
 	}
+
+	sql := "COMMIT/*!*/;\n"
+	path := filepath.Join(t.TempDir(), "preview.sql")
+	writePrivateFile(t, path, sql)
+	fake := &testutil.FakeRunner{}
+	service = NewService(fake, nil)
+	service.TempFactory = nil
+	if _, err := service.Apply(context.Background(), Request{
+		Database: testDatabase(), SQLFile: path, ExpectedSQLSHA256: digestString(sql),
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "temporary directory factory") {
+		t.Fatalf("Apply(nil temp factory) error = %v, want clear dependency error", err)
+	}
+	if len(fake.Calls) != 0 {
+		t.Fatalf("mysql calls = %#v, want none after dependency error", fake.Calls)
+	}
 }
 
 type previewFixture struct {
@@ -1112,9 +1264,8 @@ func newPreviewFixture(t *testing.T, sql string) previewFixture {
 	seedArchive(t, archives, root, testBackupAt, "mysql-bin.000001", 4)
 	binlogDir := t.TempDir()
 	writePrivateFile(t, filepath.Join(binlogDir, "mysql-bin.000001"), "binlog")
-	tempDirectory := privateTempDirectory(t)
 	fake := &testutil.FakeRunner{Result: runner.Result{Stdout: sql}}
-	service := NewService(fake, func() (string, error) { return tempDirectory, nil })
+	service := NewService(fake, privateTempFactory(t))
 	service.Archives = archives
 	service.Client.CredentialFile = testCredential
 	return previewFixture{
@@ -1133,8 +1284,7 @@ func testDatabase() mysql.Database {
 
 func privateTempFactory(t *testing.T) TempDirFactory {
 	t.Helper()
-	directory := privateTempDirectory(t)
-	return func() (string, error) { return directory, nil }
+	return func() (string, error) { return privateTempDirectory(t), nil }
 }
 
 func privateTempDirectory(t *testing.T) string {

@@ -118,12 +118,15 @@ type readSeekStatCloser interface {
 }
 
 type fileOps struct {
-	evalSymlinks func(string) (string, error)
-	lstat        func(string) (os.FileInfo, error)
-	readDir      func(string) ([]os.DirEntry, error)
-	createTemp   func(string, string) (writeSyncCloser, error)
-	openRead     func(string) (readSeekStatCloser, error)
-	chmod        func(string, os.FileMode) error
+	evalSymlinks   func(string) (string, error)
+	lstat          func(string) (os.FileInfo, error)
+	readDir        func(string) ([]os.DirEntry, error)
+	createTemp     func(string, string) (writeSyncCloser, error)
+	createSnapshot func(string, string) (privateSnapshotFile, error)
+	openRead       func(string) (readSeekStatCloser, error)
+	chmod          func(string, os.FileMode) error
+	remove         func(string) error
+	removeAll      func(string) error
 }
 
 type window struct {
@@ -276,8 +279,8 @@ func (service *Service) Preview(ctx context.Context, request Request) (Result, e
 	return resultFromSummary(retained, summary), nil
 }
 
-// Apply verifies a retained preview by hash and streams the same opened file
-// descriptor to mysql without reopening the path.
+// Apply copies a retained preview into an unlinked private snapshot, verifies
+// that snapshot by hash, and streams the same snapshot descriptor to mysql.
 func (service *Service) Apply(ctx context.Context, request Request) (Result, error) {
 	var result Result
 	expectedHash, err := validateApplyRequest(request)
@@ -296,31 +299,16 @@ func (service *Service) Apply(ctx context.Context, request Request) (Result, err
 	if err != nil {
 		return result, err
 	}
-	summary, summaryErr := summarizeSQL(ctx, input)
-	if summaryErr != nil {
-		closeErr := input.Close()
+	snapshot, snapshotErr := service.createApplySnapshot(ctx, input, request.SQLFile, expectedHash, ops)
+	if snapshotErr != nil {
 		retained, inspectErr := retainedPrivateSQL(request.SQLFile, identity, ops)
-		return result, service.failure("verify SQL", retained, errors.Join(summaryErr, closeErr, inspectErr))
-	}
-	if summary.sha256 != expectedHash {
-		closeErr := input.Close()
-		retained, inspectErr := retainedPrivateSQL(request.SQLFile, identity, ops)
-		return result, service.failure(
-			"verify SQL",
-			retained,
-			errors.Join(fmt.Errorf("SQL SHA-256 mismatch: got %s, want %s", summary.sha256, expectedHash), closeErr, inspectErr),
-		)
-	}
-	if _, err := input.Seek(0, io.SeekStart); err != nil {
-		closeErr := input.Close()
-		retained, inspectErr := retainedPrivateSQL(request.SQLFile, identity, ops)
-		return result, service.failure("rewind SQL", retained, errors.Join(err, closeErr, inspectErr))
+		return result, service.failure("verify SQL", retained, errors.Join(snapshotErr, inspectErr))
 	}
 	args, err := service.Client.MysqlArgs(request.Database)
 	if err != nil {
-		closeErr := input.Close()
+		cleanupErr := finishApplySnapshot(snapshot, ops)
 		retained, inspectErr := retainedPrivateSQL(request.SQLFile, identity, ops)
-		return result, service.failure("build mysql arguments", retained, errors.Join(err, closeErr, inspectErr))
+		return result, service.failure("build mysql arguments", retained, errors.Join(err, snapshot.sourceCloseErr, cleanupErr, inspectErr))
 	}
 
 	environment, environmentSecrets := safeCommandEnvironment(os.Environ())
@@ -329,19 +317,19 @@ func (service *Service) Apply(ctx context.Context, request Request) (Result, err
 		Name:            commandName(service.Client.MySQLCommand, defaultMySQLCommand),
 		Args:            args,
 		Env:             environment,
-		Stdin:           input,
+		Stdin:           snapshot.file,
 		SensitiveValues: commandSensitiveValues,
 	})
-	closeErr := input.Close()
-	if operationErr := errors.Join(runErr, closeErr); operationErr != nil {
+	cleanupErr := finishApplySnapshot(snapshot, ops)
+	if operationErr := errors.Join(runErr, snapshot.sourceCloseErr, cleanupErr); operationErr != nil {
 		retained, inspectErr := retainedPrivateSQL(request.SQLFile, identity, ops)
 		return result, service.failure("apply SQL", retained, errors.Join(operationErr, inspectErr), commandSensitiveValues...)
 	}
-	retained, err := retainedPrivateSQL(request.SQLFile, identity, ops)
+	retained, err := validateAppliedSQL(ctx, request.SQLFile, identity, expectedHash, ops)
 	if err != nil {
 		return result, service.failure("validate applied SQL", "", err)
 	}
-	return resultFromSummary(retained, summary), nil
+	return resultFromSummary(retained, snapshot.summary), nil
 }
 
 func validatePreviewRequest(request Request) (window, error) {
@@ -715,9 +703,6 @@ func (service *Service) validatePreviewDependencies() error {
 	if service.Archives == nil {
 		return errors.New("PITR archive service is nil")
 	}
-	if service.TempFactory == nil {
-		return errors.New("PITR temporary directory factory is nil")
-	}
 	return nil
 }
 
@@ -733,6 +718,9 @@ func (service *Service) validateApplyDependencies() error {
 	}
 	if service.Client.Runner == nil {
 		return errors.New("PITR MySQL client runner is nil")
+	}
+	if service.TempFactory == nil {
+		return errors.New("PITR temporary directory factory is nil")
 	}
 	return nil
 }
@@ -754,11 +742,20 @@ func (service *Service) effectiveOps() fileOps {
 	if service.ops.createTemp == nil {
 		service.ops.createTemp = defaults.createTemp
 	}
+	if service.ops.createSnapshot == nil {
+		service.ops.createSnapshot = defaults.createSnapshot
+	}
 	if service.ops.openRead == nil {
 		service.ops.openRead = defaults.openRead
 	}
 	if service.ops.chmod == nil {
 		service.ops.chmod = defaults.chmod
+	}
+	if service.ops.remove == nil {
+		service.ops.remove = defaults.remove
+	}
+	if service.ops.removeAll == nil {
+		service.ops.removeAll = defaults.removeAll
 	}
 	return service.ops
 }
@@ -771,10 +768,15 @@ func defaultFileOps() fileOps {
 		createTemp: func(directory, pattern string) (writeSyncCloser, error) {
 			return os.CreateTemp(directory, pattern)
 		},
+		createSnapshot: func(directory, pattern string) (privateSnapshotFile, error) {
+			return os.CreateTemp(directory, pattern)
+		},
 		openRead: func(path string) (readSeekStatCloser, error) {
 			return os.Open(path)
 		},
-		chmod: os.Chmod,
+		chmod:     os.Chmod,
+		remove:    os.Remove,
+		removeAll: os.RemoveAll,
 	}
 }
 

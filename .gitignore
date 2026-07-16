@@ -54,3 +54,5 @@ wheels/
 config.ini
 *.log
 .worktrees/
+bin/
+dist/

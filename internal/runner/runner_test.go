@@ -484,8 +484,15 @@ func TestRunnerHelperProcess(t *testing.T) {
 			_, _ = fmt.Fprint(os.Stderr, err)
 			os.Exit(2)
 		}
-		if err := os.WriteFile(values[0], []byte(fmt.Sprint(descendant.Process.Pid)), 0o600); err != nil {
+		pidTemp := values[0] + ".tmp"
+		if err := os.WriteFile(pidTemp, []byte(fmt.Sprint(descendant.Process.Pid)), 0o600); err != nil {
 			_ = descendant.Process.Kill()
+			_, _ = fmt.Fprint(os.Stderr, err)
+			os.Exit(2)
+		}
+		if err := os.Rename(pidTemp, values[0]); err != nil {
+			_ = descendant.Process.Kill()
+			_ = os.Remove(pidTemp)
 			_, _ = fmt.Fprint(os.Stderr, err)
 			os.Exit(2)
 		}

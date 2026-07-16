@@ -11,6 +11,7 @@ services:
       - --binlog-row-image=FULL
     volumes:
       - mysql-data:/var/lib/mysql
+      - backup-data:/var/lib/dumpguard/backups
       - ${DUMPGUARD_TEST_ROOT:?DUMPGUARD_TEST_ROOT is required}:/dumpguard
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping --host=127.0.0.1 --user=root --password=$$MYSQL_ROOT_PASSWORD --silent"]
@@ -20,3 +21,4 @@ services:
 
 volumes:
   mysql-data:
+  backup-data:

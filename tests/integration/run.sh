@@ -48,8 +48,6 @@ for command in docker jq go; do
   fi
 done
 
-mkdir -p "$TEST_ROOT/backups"
-chmod 0700 "$TEST_ROOT/backups"
 cp "$ROOT_DIR/tests/integration/fixtures/schema.sql" "$TEST_ROOT/schema.sql"
 cp "$ROOT_DIR/tests/integration/fixtures/seed.sql" "$TEST_ROOT/seed.sql"
 
@@ -72,7 +70,7 @@ database:
 credentials:
   file: /dumpguard/client.cnf
 backup:
-  root: /dumpguard/backups
+  root: /var/lib/dumpguard/backups
   retention_days: 0
 restore:
   create_pre_backup: false
@@ -87,6 +85,7 @@ logging:
 EOF
 
 compose up --detach --wait mysql
+compose exec -T mysql chmod 0700 /var/lib/dumpguard/backups
 
 compose exec -T mysql mysql --defaults-extra-file=/dumpguard/client.cnf <"$TEST_ROOT/schema.sql"
 compose exec -T mysql mysql --defaults-extra-file=/dumpguard/client.cnf <"$TEST_ROOT/seed.sql"

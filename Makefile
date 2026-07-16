@@ -25,11 +25,7 @@ integration:
 	done
 
 check-docs:
-	@for file in LICENSE NOTICE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md SUPPORT.md CHANGELOG.md MIGRATION.md README.md README.zh-CN.md; do \
-		test -s "$$file" || { echo "missing documentation: $$file" >&2; exit 1; }; \
-	done
-	@! rg -n 'yourusername|your_password|config\.ini|fully tested in Docker' README.md README.zh-CN.md
-	@echo "documentation checks passed"
+	@./scripts/check-docs.sh
 
 check-repo:
 	@test -f LICENSE

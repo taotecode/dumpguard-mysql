@@ -5,16 +5,27 @@ labels: [bug]
 body:
   - type: textarea
     id: description
-    attributes: {label: Description, description: What happened and what did you expect?}
-    validations: {required: true}
+    attributes:
+      label: Description
+      description: "What happened and what did you expect?"
+    validations:
+      required: true
   - type: textarea
     id: reproduce
-    attributes: {label: Reproduction, description: Provide minimal steps and sanitized configuration.}
-    validations: {required: true}
+    attributes:
+      label: Reproduction
+      description: Provide minimal steps and sanitized configuration.
+    validations:
+      required: true
   - type: textarea
     id: environment
-    attributes: {label: Environment, description: Include DumpGuard, OS, architecture, MySQL server and client versions.}
-    validations: {required: true}
+    attributes:
+      label: Environment
+      description: Include DumpGuard, OS, architecture, MySQL server and client versions.
+    validations:
+      required: true
   - type: textarea
     id: logs
-    attributes: {label: Sanitized output, description: Remove passwords, hostnames, database contents, and private paths.}
+    attributes:
+      label: Sanitized output
+      description: Remove passwords, hostnames, database contents, and private paths.

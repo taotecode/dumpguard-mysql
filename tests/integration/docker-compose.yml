@@ -1,0 +1,22 @@
+services:
+  mysql:
+    image: ${MYSQL_IMAGE:-mysql:8.0-debian}
+    platform: linux/amd64
+    environment:
+      MYSQL_ROOT_PASSWORD: dumpguard-integration-password
+    command:
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ${DUMPGUARD_TEST_ROOT:?DUMPGUARD_TEST_ROOT is required}:/dumpguard
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping --host=127.0.0.1 --user=root --password=$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  mysql-data:

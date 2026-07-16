@@ -8,7 +8,7 @@ VERSION_LDFLAGS := \
 	-X main.buildDate=$(BUILD_DATE)
 RELEASE_LDFLAGS := -s -w $(VERSION_LDFLAGS)
 
-.PHONY: build release test clean
+.PHONY: build release test integration clean
 
 build:
 	go build -ldflags "$(VERSION_LDFLAGS)" -o bin/$(APP) ./cmd/dumpguard
@@ -18,6 +18,11 @@ release:
 
 test:
 	go test ./...
+
+integration:
+	@for version in 5.7 8.0 8.4; do \
+		MYSQL_VERSION="$$version" ./tests/integration/run.sh || exit $$?; \
+	done
 
 clean:
 	rm -rf bin

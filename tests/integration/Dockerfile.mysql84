@@ -1,0 +1,21 @@
+FROM mysql:8.4 AS mysql-base
+
+FROM oraclelinux:9-slim AS mysql-client
+COPY --from=mysql-base /etc/pki/rpm-gpg/RPM-GPG-KEY-mysql /etc/pki/rpm-gpg/RPM-GPG-KEY-mysql
+RUN printf '%s\n' \
+      '[mysql8.4-community]' \
+      'name=MySQL 8.4 Community' \
+      'baseurl=https://repo.mysql.com/yum/mysql-8.4-community/el/9/$basearch/' \
+      'enabled=1' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-mysql' \
+      'module_hotfixes=true' \
+      > /etc/yum.repos.d/mysql-community.repo \
+    && microdnf install -y mysql-community-client \
+    && microdnf clean all \
+    && command -v mysqlbinlog
+
+FROM mysql-base
+COPY --from=mysql-client /usr/bin/mysqlbinlog /usr/bin/mysqlbinlog
+COPY --from=mysql-client /usr/lib64/mysql/private/ /usr/lib64/mysql/private/
+RUN mysqlbinlog --version

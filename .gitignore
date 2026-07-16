@@ -54,6 +54,7 @@ wheels/
 config.ini
 *.log
 .worktrees/
+docs/superpowers/
 bin/
 dist/
 /dumpguard

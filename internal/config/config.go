@@ -124,6 +124,27 @@ func LoadBytes(data []byte) (Config, error) {
 
 // Validate checks required fields and the permission of an optional credentials file.
 func Validate(cfg Config, modeLookup func(string) (uint32, error)) error {
+	if err := ValidateStructure(cfg); err != nil {
+		return err
+	}
+
+	if cfg.Credentials.File == "" {
+		return nil
+	}
+	if modeLookup != nil {
+		mode, err := modeLookup(cfg.Credentials.File)
+		if err != nil {
+			return errors.New("credentials.file must exist and be readable")
+		}
+		return validateCredentialsMode(mode)
+	}
+	return ValidateCredentialsFile(cfg.Credentials.File)
+}
+
+// ValidateStructure checks runtime fields without selecting or opening a
+// credential source. Callers that implement credential precedence use this
+// before validating the selected source.
+func ValidateStructure(cfg Config) error {
 	if strings.TrimSpace(cfg.Database.Host) == "" {
 		return errors.New("database.host must not be empty")
 	}
@@ -151,24 +172,18 @@ func Validate(cfg Config, modeLookup func(string) (uint32, error)) error {
 	if !validLogLevel(cfg.Logging.Level) {
 		return errors.New("logging.level must be one of debug, info, warn, or error")
 	}
-
-	if cfg.Credentials.File == "" {
-		return nil
-	}
-	if modeLookup != nil {
-		mode, err := modeLookup(cfg.Credentials.File)
-		if err != nil {
-			return errors.New("credentials.file must exist and be readable")
-		}
-		return validateCredentialsMode(mode)
-	}
-	return validateCredentialsFile(cfg.Credentials.File)
+	return nil
 }
 
-func validateCredentialsFile(path string) error {
-	info, err := os.Stat(path)
+// ValidateCredentialsFile verifies a stable, private MySQL option file without
+// following a final-path symlink.
+func ValidateCredentialsFile(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
 		return errors.New("credentials.file must exist and be readable")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("credentials.file must not be a symlink")
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("credentials.file must be a regular file")
@@ -180,6 +195,13 @@ func validateCredentialsFile(path string) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return errors.New("credentials.file must be readable")
+	}
+	openedInfo, statErr := file.Stat()
+	if statErr != nil {
+		return errors.Join(errors.New("credentials.file could not be inspected"), file.Close())
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) {
+		return errors.Join(errors.New("credentials.file identity changed while opening"), file.Close())
 	}
 	if err := file.Close(); err != nil {
 		return errors.New("credentials.file could not be closed")

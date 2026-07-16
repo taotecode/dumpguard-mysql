@@ -391,6 +391,22 @@ func TestValidateRequiresCredentialsFileMode0600(t *testing.T) {
 	}
 }
 
+func TestValidateCredentialsFileRejectsSymlink(t *testing.T) {
+	directory := t.TempDir()
+	target := filepath.Join(directory, "client.cnf")
+	link := filepath.Join(directory, "client-link.cnf")
+	if err := os.WriteFile(target, []byte("[client]\nuser=dumpguard\n"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink() error = %v", err)
+	}
+
+	if err := ValidateCredentialsFile(link); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("ValidateCredentialsFile() error = %v, want symlink rejection", err)
+	}
+}
+
 func TestValidateProductionCredentialsAcceptsRegularFileMode0600(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mysql.cnf")
 	if err := os.WriteFile(path, []byte("[client]\nuser=dumpguard\n"), 0o600); err != nil {

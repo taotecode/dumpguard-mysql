@@ -109,13 +109,18 @@ manifest 必须整体存在才会被 `list` 视为有效备份。
 备份。保护性备份失败时立即终止，不允许继续覆盖目标数据库。恢复完成后执行数据库、
 表和记录级验证；验证失败时返回非零退出码并保留日志和临时 SQL。
 
-PITR 流程由 `preview` 和 `apply` 共享同一个提取器：
+PITR 流程由 `preview` 和 `apply` 共享同一个可重放 SQL 文件：
 
 1. 验证起止时间、数据库名和 binlog 目录。
-2. 读取 manifest 中最近一次全量备份的 binlog/GTID 起点。
-3. 调用 `mysqlbinlog` 生成完整事务边界的 SQL 临时文件。
-4. `preview` 输出摘要、SQL 行数、事务数量和临时文件路径。
-5. `apply` 在 `--yes` 确认后把同一 SQL 文件交给 `mysql` 执行。
+2. 读取不晚于起始时间的最近一次校验通过的全量备份 manifest；`v0.1.0` 使用其
+   binlog file/position 起点，坐标缺失时拒绝 PITR 且不回退旧备份，不宣称 GTID
+   过滤支持。
+3. 从挂载到本机的 binlog 目录安全枚举起点及后续连续文件，调用 `mysqlbinlog`
+   的 `--base64-output=AUTO --verbose` 生成可直接重放的 SQL 临时文件。
+4. `preview` 输出摘要、SQL 行数、提交事务数量、SHA-256 和临时文件路径；成功或失败
+   都保留 SQL 文件供人工审查。
+5. `apply` 必须同时接收同一 SQL 文件和 `preview` 返回的 SHA-256，校验一致后在
+   `--yes` 确认下把已校验的同一文件描述符交给 `mysql` 执行。
 
 首版不提供不可靠的表名文本过滤，不在远程服务器上假设本地存在 binlog 文件；远程
 binlog 必须由用户先挂载或复制到本机指定目录。PITR 失败时保留 SQL 文件，便于人工
@@ -177,7 +182,7 @@ README 同时提供英文主文档和简体中文文档，明确真实验证过�
 - MySQL 5.7、8.0、8.4 集成测试全部通过。
 - 备份归档、manifest、SHA-256 和保留清理可重复验证。
 - 恢复前保护性备份失败时不会执行正式恢复。
-- PITR preview 与 apply 使用同一 SQL 提取结果，失败时保留可审查文件。
+- PITR preview 与 apply 使用同一份可重放 SQL 及可信 SHA-256，失败时保留可审查文件。
 - `ps`、日志、Git diff 和测试输出中不出现明文数据库密码。
 - `dumpguard --help`、`config init`、`version` 和 `--json` 输出稳定且可脚本化。
 - GitHub 仓库具备许可证、治理、CI、Release、迁移和贡献所需文件。

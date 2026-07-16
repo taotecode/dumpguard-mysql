@@ -412,6 +412,7 @@ git commit -m "feat(恢复): 添加校验、保护性备份与验证流程"
 
 **文件：**
 - 创建：`internal/pitr/service.go`、`internal/pitr/service_test.go`
+- 修改：`internal/mysql/client.go`、`internal/mysql/client_test.go`
 
 - [ ] **步骤 1：编写 PITR 失败测试**
 
@@ -421,11 +422,18 @@ func TestValidateWindowRejectsReversedTime(t *testing.T) {
 }
 
 func TestPreviewAndApplyUseSameSQLFile(t *testing.T) {
-	runner := testutil.FakeRunner{}
-	svc := NewService(runner, t.TempDir)
-	preview, err := svc.Preview(context.Background(), Request{Database: "app", From: "2026-07-15T09:00:00Z", To: "2026-07-15T10:00:00Z", BinlogDir: "/var/lib/mysql"})
+	runner := &testutil.FakeRunner{}
+	svc := NewService(runner, func() (string, error) { return t.TempDir(), nil })
+	svc.Client.CredentialFile = "/secure/client.cnf"
+	preview, err := svc.Preview(context.Background(), Request{
+		Database: mysql.Database{Host: "db.internal", Port: 3306, User: "backup", Name: "app"},
+		BackupRoot: backupRoot, From: "2026-07-15T09:00:00Z", To: "2026-07-15T10:00:00Z", BinlogDir: binlogDir,
+	})
 	if err != nil { t.Fatal(err) }
-	apply, err := svc.Apply(context.Background(), Request{Database: "app", From: "2026-07-15T09:00:00Z", To: "2026-07-15T10:00:00Z", BinlogDir: "/var/lib/mysql", SQLFile: preview.SQLFile})
+	apply, err := svc.Apply(context.Background(), Request{
+		Database: mysql.Database{Host: "db.internal", Port: 3306, User: "backup", Name: "app"},
+		SQLFile: preview.SQLFile, ExpectedSQLSHA256: preview.SQLSHA256,
+	})
 	if err != nil { t.Fatal(err) }
 	if preview.SQLSHA256 != apply.SQLSHA256 { t.Fatalf("preview/apply differ: %s %s", preview.SQLSHA256, apply.SQLSHA256) }
 }
@@ -439,7 +447,59 @@ func TestPreviewAndApplyUseSameSQLFile(t *testing.T) {
 
 - [ ] **步骤 3：实现 PITR 服务**
 
-定义 `Request{Database, From, To, BinlogDir, SQLFile}`、`Result{SQLFile, SQLSHA256, Lines, Transactions}`。`NewService` 接收 runner 和 `func() string` 临时目录工厂。`Preview` 验证 ISO 8601 时间、调用 `mysqlbinlog --start-datetime --stop-datetime --database --base64-output=DECODE-ROWS --verbose`，写入隔离 SQL 文件并统计摘要；`Apply` 只接受已存在且校验和一致的 SQL 文件，再调用 `mysql` 执行。两者不做表名 grep 过滤，不从配置中执行 Shell。
+定义：
+
+```go
+type Request struct {
+	Database          mysql.Database
+	BackupRoot        string
+	From              string
+	To                string
+	BinlogDir         string
+	SQLFile           string
+	ExpectedSQLSHA256 string
+}
+
+type Result struct {
+	SQLFile      string
+	SQLSHA256    string
+	Lines        int64
+	Transactions int64
+}
+
+type TempDirFactory func() (string, error)
+```
+
+`NewService` 接收 runner 和 `TempDirFactory`，并持有可注入的 `*mysql.Client` 与
+`*archive.Service`。实现要求：
+
+- `Preview` 严格解析带时区、秒精度的 RFC3339 起止时间，按 instant 比较后转换成 UTC
+  `YYYY-MM-DD HH:MM:SS`，并让 `mysqlbinlog` 在 `TZ=UTC` 下执行。
+- 从 `BackupRoot` 选择不晚于 `From` 的最近一次校验通过的 manifest；选中的 manifest
+  坐标缺失、起点文件缺失或文件序号断档必须失败，不得静默回退到更旧备份；`v0.1.0`
+  不实现 GTID 过滤。
+- canonicalize 本地 `BinlogDir`，只接受与 manifest 起点同前缀、数字后缀连续的非
+  symlink 常规文件并按数字顺序传参，不使用远程读取参数。
+- 扩展 `mysql.Client.BinlogArgs` 接收首文件 position，使用
+  `--start-position --start-datetime --stop-datetime --database
+  --base64-output=AUTO --verbose -- <files...>`。`AUTO` 保留 ROW binlog 的可重放
+  `BINLOG` 载荷；禁止使用只适合阅读、不可执行的 `DECODE-ROWS` 产物。
+- `Preview` 在 `0700` 隔离目录创建 `0600` SQL，流式写入并统计物理行数与提交事务
+  边界，不使用有 token 上限的 Scanner；成功或命令失败/取消均保留完整或部分 SQL，
+  错误通过结构化 Failure 暴露阶段和路径。
+- `mysqlbinlog` 与 `mysql` 子进程环境必须移除 `MYSQL_PWD`、`DUMPGUARD_DB_PASSWORD`
+  等密码变量；凭证只通过已校验的 option file 传递，`TZ=UTC` 不得重新引入敏感环境。
+- `Apply` 必须要求 64 位十六进制 `ExpectedSQLSHA256`；对 SQL 执行
+  `Lstat -> Open -> Fstat/SameFile`，拒绝 symlink/FIFO/目录及非私有权限，在同一打开
+  FD 上流式计算 SHA/摘要、seek 回起点，再作为 `mysql` 的 stdin。缺失或不匹配的 SHA
+  不得调用 MySQL。
+- 两者不做表名 grep，不执行 Shell，不远程拉取 binlog。事务完整性由官方
+  `mysqlbinlog` 原样输出和任务 10 的真实 ROW binlog 集成测试证明，不自研解析器。
+
+必测边界包括：无效/无时区/小数秒/相等或逆序时间，不同 offset 的同一 instant，
+manifest 选择与空坐标，binlog 数字排序/断档/symlink/FIFO，超长 SQL 行与无末尾换行，
+preview 失败留存，apply 缺失/非法/不匹配 SHA 时零 MySQL，路径身份替换、context 取消、
+凭证不进入输出或错误。
 
 - [ ] **步骤 4：运行测试确认通过**
 
@@ -518,7 +578,11 @@ git commit -m "feat(CLI): 添加统一命令与 JSON 输出"
 
 - [ ] **步骤 3：实现集成流程**
 
-脚本等待健康检查后：初始化数据、执行 `dumpguard backup`、删除并重建数据库、执行 `dumpguard restore --yes`、检查记录；随后插入第二批数据、刷新 binlog、执行 `pitr preview` 和 `pitr apply --yes`，最后检查记录数和内容。每个阶段失败都打印容器日志并执行 `docker compose down -v`。
+脚本等待健康检查后：初始化第一批数据并执行 `dumpguard backup`，随后插入第二批数据、
+刷新 binlog 并记录目标时间；再删除并重建数据库、执行 `dumpguard restore --yes` 验证只含
+第一批数据，最后对备份时间到目标时间执行 `pitr preview`，把其 SQL 路径与 SHA-256
+传给 `pitr apply --yes`，验证两批记录数和内容。每个阶段失败都打印容器日志并执行
+`docker compose down -v`。
 
 - [ ] **步骤 4：运行三版本集成测试**
 

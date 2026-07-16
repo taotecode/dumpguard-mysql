@@ -39,6 +39,14 @@ type Database struct {
 	Name string
 }
 
+// BinlogOptions describes a replayable local mysqlbinlog extraction.
+type BinlogOptions struct {
+	StartPosition uint64
+	StartTime     string
+	StopTime      string
+	Files         []string
+}
+
 // Verification describes the database state observed by VerifyDatabase.
 type Verification struct {
 	DatabaseExists bool
@@ -151,25 +159,28 @@ func (client *Client) MysqlArgs(database Database) ([]string, error) {
 }
 
 // BinlogArgs builds safe mysqlbinlog arguments for a database and time window.
-func (client *Client) BinlogArgs(database Database, from, to string, files []string) ([]string, error) {
+func (client *Client) BinlogArgs(database Database, options BinlogOptions) ([]string, error) {
 	if err := ValidateIdentifier(database.Name); err != nil {
 		return nil, err
 	}
-	fromTime, ok := parseBinlogTime(from)
+	if options.StartPosition == 0 {
+		return nil, errors.New("binary log start position must be greater than zero")
+	}
+	fromTime, ok := parseBinlogTime(options.StartTime)
 	if !ok {
 		return nil, errors.New("binary log start datetime must use YYYY-MM-DD HH:MM:SS")
 	}
-	toTime, ok := parseBinlogTime(to)
+	toTime, ok := parseBinlogTime(options.StopTime)
 	if !ok {
 		return nil, errors.New("binary log stop datetime must use YYYY-MM-DD HH:MM:SS")
 	}
 	if !fromTime.Before(toTime) {
 		return nil, errors.New("binary log start datetime must be before stop datetime")
 	}
-	if len(files) == 0 {
+	if len(options.Files) == 0 {
 		return nil, errors.New("at least one binary log file is required")
 	}
-	for _, file := range files {
+	for _, file := range options.Files {
 		if file == "" || strings.ContainsAny(file, "\x00\r\n") {
 			return nil, errors.New("binary log file contains an unsupported value")
 		}
@@ -177,14 +188,15 @@ func (client *Client) BinlogArgs(database Database, from, to string, files []str
 
 	args := client.connectionArgs(database)
 	args = append(args,
-		"--start-datetime="+from,
-		"--stop-datetime="+to,
+		"--start-position="+strconv.FormatUint(options.StartPosition, 10),
+		"--start-datetime="+options.StartTime,
+		"--stop-datetime="+options.StopTime,
 		"--database="+database.Name,
-		"--base64-output=DECODE-ROWS",
+		"--base64-output=AUTO",
 		"--verbose",
 		"--",
 	)
-	args = append(args, files...)
+	args = append(args, options.Files...)
 	return args, nil
 }
 

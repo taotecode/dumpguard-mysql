@@ -249,9 +249,12 @@ func TestBinlogArgsIncludesTimeBoundsAndEachFileAsAnArgument(t *testing.T) {
 
 	got, err := client.BinlogArgs(
 		testDatabase("app"),
-		"2026-07-15 01:02:03",
-		"2026-07-15 04:05:06",
-		files,
+		BinlogOptions{
+			StartPosition: 456,
+			StartTime:     "2026-07-15 01:02:03",
+			StopTime:      "2026-07-15 04:05:06",
+			Files:         files,
+		},
 	)
 	if err != nil {
 		t.Fatalf("BinlogArgs() error = %v", err)
@@ -261,10 +264,11 @@ func TestBinlogArgsIncludesTimeBoundsAndEachFileAsAnArgument(t *testing.T) {
 		"--host", "db.internal",
 		"--port", "3307",
 		"--user", "backup",
+		"--start-position=456",
 		"--start-datetime=2026-07-15 01:02:03",
 		"--stop-datetime=2026-07-15 04:05:06",
 		"--database=app",
-		"--base64-output=DECODE-ROWS",
+		"--base64-output=AUTO",
 		"--verbose",
 		"--",
 		"/var/lib/mysql/mysql-bin.000041",
@@ -279,9 +283,12 @@ func TestBinlogArgsKeepsLeadingDashFilenameAfterOptionTerminator(t *testing.T) {
 
 	got, err := client.BinlogArgs(
 		testDatabase("app"),
-		"2026-07-15 01:02:03",
-		"2026-07-15 04:05:06",
-		files,
+		BinlogOptions{
+			StartPosition: 4,
+			StartTime:     "2026-07-15 01:02:03",
+			StopTime:      "2026-07-15 04:05:06",
+			Files:         files,
+		},
 	)
 	if err != nil {
 		t.Fatalf("BinlogArgs() error = %v", err)
@@ -312,9 +319,12 @@ func TestBinlogArgsRejectsUnsafeDatabaseAndMissingFiles(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if args, err := client.BinlogArgs(
 				testDatabase(test.database),
-				"2026-07-15 01:02:03",
-				"2026-07-15 04:05:06",
-				test.files,
+				BinlogOptions{
+					StartPosition: 4,
+					StartTime:     "2026-07-15 01:02:03",
+					StopTime:      "2026-07-15 04:05:06",
+					Files:         test.files,
+				},
 			); err == nil || args != nil {
 				t.Fatalf("BinlogArgs() = %#v, %v, want nil args and error", args, err)
 			}
@@ -341,11 +351,29 @@ func TestBinlogArgsRejectsInvalidTimeBounds(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			client := testClient(&testutil.FakeRunner{})
-			args, err := client.BinlogArgs(testDatabase("app"), test.from, test.to, []string{"mysql-bin.000001"})
+			args, err := client.BinlogArgs(testDatabase("app"), BinlogOptions{
+				StartPosition: 4,
+				StartTime:     test.from,
+				StopTime:      test.to,
+				Files:         []string{"mysql-bin.000001"},
+			})
 			if err == nil || args != nil {
 				t.Fatalf("BinlogArgs(%q, %q) = %#v, %v, want nil args and time-bound error", test.from, test.to, args, err)
 			}
 		})
+	}
+}
+
+func TestBinlogArgsRejectsZeroStartPosition(t *testing.T) {
+	client := testClient(&testutil.FakeRunner{})
+
+	args, err := client.BinlogArgs(testDatabase("app"), BinlogOptions{
+		StartTime: "2026-07-15 01:02:03",
+		StopTime:  "2026-07-15 04:05:06",
+		Files:     []string{"mysql-bin.000001"},
+	})
+	if err == nil || args != nil {
+		t.Fatalf("BinlogArgs(zero position) = %#v, %v, want nil args and error", args, err)
 	}
 }
 

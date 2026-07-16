@@ -370,6 +370,18 @@ func (s *Service) VerifyContext(ctx context.Context, archivePath string) (Item, 
 // List returns committed archives for database, newest first. Complete archives
 // whose contents fail verification remain visible with ChecksumValid false.
 func (s *Service) List(root, database string) ([]Item, error) {
+	return s.ListContext(context.Background(), root, database)
+}
+
+// ListContext returns committed archives while allowing long verification and
+// directory walks to be canceled. List preserves the original background API.
+func (s *Service) ListContext(ctx context.Context, root, database string) ([]Item, error) {
+	if ctx == nil {
+		return nil, errors.New("archive list context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if database != "" && !validDatabaseName(database) {
 		return nil, fmt.Errorf("unsafe database name %q", database)
 	}
@@ -401,6 +413,9 @@ func (s *Service) List(root, database string) ([]Item, error) {
 	}
 
 	err = filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -419,12 +434,12 @@ func (s *Service) List(root, database string) ([]Item, error) {
 		if !complete {
 			return nil
 		}
-		item, verifyErr := s.Verify(result.Archive)
+		item, verifyErr := s.VerifyContext(ctx, result.Archive)
 		if errors.Is(verifyErr, ErrIncomplete) || errors.Is(verifyErr, os.ErrNotExist) {
 			return nil
 		}
 		if verifyErr != nil && item.Metadata.CreatedAt.IsZero() {
-			metadata, metadataErr := readManifest(result.Manifest)
+			metadata, metadataErr := readManifestContext(ctx, result.Manifest)
 			if metadataErr == nil {
 				item.Metadata = metadata
 			}

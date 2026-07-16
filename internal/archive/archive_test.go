@@ -1180,6 +1180,21 @@ func TestListRejectsUnsafeDatabase(t *testing.T) {
 	}
 }
 
+func TestListContextHonorsCancellationAndRejectsNilContext(t *testing.T) {
+	service := New()
+	root := t.TempDir()
+	finalizeFixture(t, root, "app", time.Date(2026, time.July, 15, 12, 30, 0, 0, time.UTC), "dump")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if items, err := service.ListContext(ctx, root, "app"); !errors.Is(err, context.Canceled) || items != nil {
+		t.Fatalf("ListContext(canceled) = %#v, %v, want nil items and context.Canceled", items, err)
+	}
+	if items, err := service.ListContext(nil, root, "app"); err == nil || items != nil {
+		t.Fatalf("ListContext(nil) = %#v, %v, want nil items and error", items, err)
+	}
+}
+
 func TestListSupportsSafeDatabaseNameContainingPart(t *testing.T) {
 	root := t.TempDir()
 	database := "sales.part"

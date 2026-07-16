@@ -8,7 +8,7 @@ VERSION_LDFLAGS := \
 	-X main.buildDate=$(BUILD_DATE)
 RELEASE_LDFLAGS := -s -w $(VERSION_LDFLAGS)
 
-.PHONY: build release test integration clean
+.PHONY: build release test integration check-docs clean
 
 build:
 	go build -ldflags "$(VERSION_LDFLAGS)" -o bin/$(APP) ./cmd/dumpguard
@@ -23,6 +23,13 @@ integration:
 	@for version in 5.7 8.0 8.4; do \
 		MYSQL_VERSION="$$version" ./tests/integration/run.sh || exit $$?; \
 	done
+
+check-docs:
+	@for file in LICENSE NOTICE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md SUPPORT.md CHANGELOG.md MIGRATION.md README.md README.zh-CN.md; do \
+		test -s "$$file" || { echo "missing documentation: $$file" >&2; exit 1; }; \
+	done
+	@! rg -n 'yourusername|your_password|config\.ini|fully tested in Docker' README.md README.zh-CN.md
+	@echo "documentation checks passed"
 
 clean:
 	rm -rf bin
